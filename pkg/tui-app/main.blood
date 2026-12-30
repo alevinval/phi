@@ -1,0 +1,16 @@
+namespace phi
+
+pub fn main() needs { std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Env, std.sys.Clock, std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.Malformed, std.io.TooLong } {
+    let shape = parse_args(std.os.args())
+    if shape is .UsageError { std.sys.Stdio.write_out("usage: phi [prompt]\n")?; std.os.exit(2u8) }
+    let cfg = resolve_config()
+    if shape is .SingleShot { prompt } {
+        provide { std.tasks.Tasks = std.tasks.PoolTasks } { std.os.exit(run_single(cfg, prompt)?.to_u8()) }
+    }
+    if std.sys.Stdio.is_tty(0i32) && std.sys.Stdio.is_tty(1i32) {
+        provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.tasks.Tasks = std.tasks.PoolTasks } {
+            std.os.exit(run_tui(cfg).to_u8())
+        }
+    }
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } { run_repl(cfg)? }
+}

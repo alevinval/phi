@@ -1,0 +1,723 @@
+namespace phi
+
+priv fn block_expanded(b: Block) -> bool { match b { .Thinking { expanded, .. } => expanded, .ToolCall { expanded, .. } => expanded, _ => false } }
+priv fn block_lines(b: Block) -> Vec<str> { match b { .Thinking { lines, .. } => lines.clone(), .ToolCall { header, .. } => header.clone(), .UserPrompt { lines } => lines.clone(), .Answer { lines } => lines.clone(), .Welcome { lines } => lines.clone(), .Shortcuts { lines } => lines.clone() } }
+priv fn draw_state(mut s: State, w: u64, h: u64) -> tui.TestApp<UiMsg> { let app: tui.TestApp<UiMsg> = tui.TestApp.new<UiMsg>(w.to_u16(), h.to_u16()); let _ = app.draw() { mut v => s.draw(mut v) }; app }
+priv fn redraw(mut app: tui.TestApp<UiMsg>, mut s: State) { let _ = app.draw() { mut v => State.draw(mut s, mut v) } }
+priv fn push_l_lines(mut blocks: Vec<Block>) { for i: u64 in 0..10 { push_final_output(mut blocks, "L${i}") } }
+
+
+test "push_final_output splits lines and drops trailing empty" {
+    let blocks: Vec<Block> = []
+    push_final_output(mut blocks, "one\ntwo\n")
+    assert blocks.len() == 1 && block_lines(blocks[0]) == ["one", "two"]
+    push_final_output(mut blocks, "")
+    assert blocks.len() == 1 && block_lines(blocks[0]).len() == 2
+}
+
+test "submit replies on empty input without a job" {
+    let jobs: std.sync.Channel<Job> = std.sync.Channel.new<Job>(4)
+    let sink = jobs.sink()
+    let s = State.new()
+    s.input.set_text("   ")
+    s.submit( sink)
+    assert match s.transcript[0] { .Answer { lines } => lines[0].clone(), _ => "" } .contains("enter a prompt")
+    match jobs.try_recv() { .Err(std.sync.TryRecvError.Empty) => (), _ => assert false }
+    std.sync.Sink.release(move sink)
+    let _ = std.sync.Channel.into_vec(move jobs)
+}
+
+test "submit enqueues prompt and bash once, then busy-guard blocks" {
+    provide { std.sys.Clock.Live } {
+
+        let jobs: std.sync.Channel<Job> = std.sync.Channel.new<Job>(4)
+        let sink = jobs.sink()
+        let s = State.new()
+        s.input.set_text("hello")
+        s.submit( sink)
+        assert s.busy
+        assert jobs.try_recv() is .Ok(.Prompt { text }) && text == "hello"
+        s.input.set_text("again")
+        s.submit( sink)
+        match jobs.try_recv() { .Err(std.sync.TryRecvError.Empty) => (), _ => assert false }
+        s.update( UiMsg.Reply { text: "hi\nthere" })
+        assert !s.busy && block_lines(s.transcript[s.transcript.len() - 1])[block_lines(s.transcript[s.transcript.len() - 1]).len() - 2..] == ["hi", "there"]
+        std.sync.Sink.release(move sink)
+        let _ = std.sync.Channel.into_vec(move jobs)
+    }
+}
+test "update renders reasoning and tool events without clearing busy" {
+    provide { std.sys.Clock.Live } {
+
+        let s = State.new()
+        s.busy = true
+        s.update( UiMsg.Event(ChatEvent.ReasoningStart { }))
+        s.update( UiMsg.Event(ChatEvent.ReasoningDelta { text: "check the files\nthen run"  }))
+        assert s.busy && s.transcript[0].is_thinking() && !block_expanded(s.transcript[0]) && block_lines(s.transcript[0]) == ["check the files", "then run"]
+        s.update( UiMsg.Event(ChatEvent.ToolCall { name: "$", args: "pwd" , index: 0 }))
+        assert match s.transcript[s.transcript.len() - 1] { .ToolCall { header } => header[0].clone(), _ => "" } == "$ pwd"
+        s.update( UiMsg.Event(ChatEvent.ToolResult { name: "$", output: "/home\n", ok: true }))
+        assert s.busy && s.transcript[s.transcript.len() - 1].is_tool_call() && match s.transcript[s.transcript.len() - 1] { .ToolCall { ok } => ok, _ => true }
+        s.update( UiMsg.Reply { text: "done" })
+        assert !s.busy
+    }
+}
+test "draw shows reasoning and tool lines" {
+    provide { std.sys.Clock.Live } {
+
+        let s = State.new()
+        s.update( UiMsg.Event(ChatEvent.ReasoningStart { }))
+        s.update( UiMsg.Event(ChatEvent.ReasoningDelta { text: "thinking aloud"  }))
+        s.update( UiMsg.Event(ChatEvent.ToolCall { name: "$", args: "pwd" , index: 0 }))
+        s.update( UiMsg.Event(ChatEvent.ToolResult { name: "$", output: "/home", ok: true }))
+        assert s.toggle_thinking() && block_expanded(s.transcript[0]) // thinking collapses by default; expand to show text
+        assert s.toggle_tool_calls() && block_expanded(s.transcript[1]) // tool calls collapse by default; expand to show output
+        let app = draw_state(mut s, 40, 18)
+        // The tool call leaves the thinking block collapsed by default; output lives inside the
+        // green call box, not in a separate header block, and success shows no
+        // "exit 0" line (the green bg carries the status).
+        assert app.contains("thinking aloud") && app.contains("$ pwd") && !app.contains("exit 0") && app.contains("/home") && !app.contains("▸ $")
+        assert BlockKind.style(.Thinking).bg == ui.tokens.PackedColor.hex(0x2a3648u32)
+        assert app.ansi_str().contains("48;2;41;84;57")
+    }
+}
+test "draw follows tail when transcript overflows the viewport" {
+    let s = State.new()
+    push_l_lines(mut s.transcript)
+    let app = draw_state(mut s, 40, 13)
+    // 13 rows - input - status - gaps = 6 transcript rows: only the last six fit.
+    assert app.contains("L9") && app.contains("L8") && app.contains("L7") && app.contains("L6") && app.contains("L5") && !app.contains("L4") && !app.contains("L0")
+    assert s.scroll_offset == 6 && s.following && s.view_h == 6
+}
+
+test "draw follows tail past a tool-call box (box padding count)" {
+    provide { std.sys.Clock.Live } {
+
+        let s = State.new()
+        push_l_lines(mut s.transcript)
+        s.update( UiMsg.Event(ChatEvent.ToolCall { name: "$", args: "pwd" , index: 0 }))
+        s.update( UiMsg.Event(ChatEvent.ToolResult { name: "$", output: "/home", ok: true }))
+        assert s.toggle_tool_calls() && block_expanded(s.transcript[s.transcript.len()-1]) // expand collapsed default to show output
+        // Rendered: one output block (2 pad + 10 rows) + box padding (2) + header + output = 16 rows.
+        let app = draw_state(mut s, 40, 16)
+        assert s.view_h == 9 && s.scroll_offset == 7 && s.following
+        assert app.contains("L9") && app.contains("$ pwd") && app.contains("/home") && app.contains("L8") && app.contains("L7") && app.contains("L6") && !app.contains("L5") && !app.contains("L4")
+        // Manual scroll must be able to reach the same bottom.
+        assert s.scroll_by( -100) && s.scroll_by( 100) && s.scroll_offset == 7 && s.following
+    }
+}
+test "scroll_by clamps and re-engages following at the tail" {
+    let s = State.new()
+    push_l_lines(mut s.transcript)
+    s.view_h = 2
+    s.scroll_offset = 8
+    assert s.scroll_by( -3) && s.scroll_offset == 5 && !s.following
+    assert s.scroll_by( -100) && s.scroll_offset == 0
+    assert !s.scroll_by( -1) && s.scroll_offset == 0
+    assert s.scroll_by( 100) && s.scroll_offset == 10 && s.following
+    assert s.scroll_page() && s.scroll_offset == 8 && !s.following
+    // PageDown snaps straight to the tail (not just one page) and follows.
+    s.scroll_offset = 0
+    assert s.follow_tail() && s.scroll_offset == 10 && s.following
+    assert !s.follow_tail()
+    s.scroll_offset = 0
+}
+
+test "on_event scrolls on PageUp and wheel, ignoring wheel over the input" {
+    let jobs: std.sync.Channel<Job> = std.sync.Channel.new<Job>(4)
+    let sink = jobs.sink()
+    let s = State.new()
+    push_l_lines(mut s.transcript)
+    s.view_h = 2
+    s.scroll_offset = 8
+    assert s.on_event( terminal.Event.Key { code: terminal.KEY_PAGE_UP, mods: 0, kind: terminal.KEY_PRESS }, [], sink) is .Redraw
+    assert s.scroll_offset == 6 && !s.following
+    assert s.on_event( terminal.Event.Mouse { kind: terminal.MOUSE_SCROLL_UP, button: 0, col: 0, row: 0, mods: 0 }, [], sink) is .Redraw
+    assert s.scroll_offset == 3
+    // Row 5 is below the 2-row transcript viewport: no scroll.
+    assert s.on_event( terminal.Event.Mouse { kind: terminal.MOUSE_SCROLL_DOWN, button: 0, col: 0, row: 5, mods: 0 }, [], sink) is .None && s.scroll_offset == 3
+    assert s.on_event( terminal.Event.Mouse { kind: terminal.MOUSE_SCROLL_DOWN, button: 0, col: 0, row: 1, mods: 0 }, [], sink) is .Redraw
+    assert s.scroll_offset == 6
+    std.sync.Sink.release(move sink)
+    let _ = std.sync.Channel.into_vec(move jobs)
+}
+
+test "draw shows transcript and placeholder" {
+    let s = State.new()
+    push_final_output(mut s.transcript, "hello")
+    let app = draw_state(mut s, 40, 16)
+    assert app.contains("hello") && app.contains("ask phi") && !app.contains("enter: send")
+}
+
+test "append_reasoning_delta merges mid-line splits into one entry" {
+    let blocks: Vec<Block> = []
+    let open = append_reasoning_delta(mut blocks, "check the", false, true)
+    open = append_reasoning_delta(mut blocks, " files\nthen", open, true)
+    open = append_reasoning_delta(mut blocks, " run\n", open, true)
+    assert blocks.len() == 1 && block_lines(blocks[0]) == ["check the files", "then run"]
+}
+
+test "failed tool result turns its call box red and shows raw output" {
+    provide { std.sys.Clock.Live } {
+
+        let s = State.new()
+        s.update( UiMsg.Event(ChatEvent.ToolCall { name: "$", args: "exit 3" , index: 0 }))
+        s.update( UiMsg.Event(ChatEvent.ToolResult { name: "$", output: "oops", ok: false }))
+        assert match s.transcript[0] { .ToolCall { ok } => !ok, _ => false }
+        assert s.toggle_tool_calls() && block_expanded(s.transcript[0]) // expand collapsed default to show raw output
+        let app = draw_state(mut s, 40, 16)
+        assert BlockKind.style(.ToolFail).bg == ui.tokens.PackedColor.hex(0x5a2e2eu32)
+        assert app.contains("oops") && !app.ansi_str().contains("48;2;41;84;57")
+    }
+}
+test "tool output follows its call and counts toward visible length" {
+    provide { std.sys.Clock.Live } {
+
+        let s = State.new()
+        s.update( UiMsg.Event(ChatEvent.ToolCall { name: "$", args: "one" , index: 0 }))
+        s.update( UiMsg.Event(ChatEvent.ToolResult { name: "$", output: "one", ok: true }))
+        s.update( UiMsg.Event(ChatEvent.ToolCall { name: "$", args: "two" , index: 0 }))
+        s.update( UiMsg.Event(ChatEvent.ToolResult { name: "$", output: "two\nthree", ok: true }))
+        assert visible_transcript_len_w(s.transcript, 0) == 5 // collapsed by default: first call top pad (1) + header; last call full padding (2) + header
+        assert s.transcript.len() == 2 && s.transcript[1].is_tool_call()
+    }
+}
+test "thinking blocks stay open across rounds and stay expanded on tool call / output" {
+    provide { std.sys.Clock.Live } {
+
+        let s = State.new()
+        s.update( UiMsg.Event(ChatEvent.ReasoningStart { }))
+        s.update( UiMsg.Event(ChatEvent.ReasoningDelta { text: "first\n"  }))
+        s.update( UiMsg.Event(ChatEvent.ReasoningEnd { })) // round ended, job continues: still one open block
+        s.update( UiMsg.Event(ChatEvent.ReasoningStart { })) // next round merges, no second header
+        s.update( UiMsg.Event(ChatEvent.ReasoningDelta { text: "second"  }))
+        let thinking_n: u64 = 0
+        for b in s.transcript.view_of() { if b is .Thinking { .. } { thinking_n += 1 } }
+        assert thinking_n == 1 && !block_expanded(s.transcript[0]) && block_lines(s.transcript[0]) == ["first", "second"]
+        s.update( UiMsg.Event(ChatEvent.ToolCall { name: "$", args: "pwd" , index: 0 }))
+        assert !block_expanded(s.transcript[0])
+        s.update( UiMsg.Event(ChatEvent.ReasoningStart { }))
+        s.update( UiMsg.Event(ChatEvent.ReasoningDelta { text: "again"  }))
+        let thinking_n: u64 = 0
+        for b in s.transcript.view_of() { if b is .Thinking { .. } { thinking_n += 1 } }
+        assert thinking_n == 2
+        s.update( UiMsg.Reply { text: "done" }) // actual output closes it
+        assert s.transcript[2].is_thinking() && !block_expanded(s.transcript[2])
+    }
+}
+test "thinking blocks stay collapsed on tool call and Alt+T toggles them" {
+    provide { std.sys.Clock.Live } {
+
+        let s = State.new()
+        s.update( UiMsg.Event(ChatEvent.ReasoningStart { }))
+        s.update( UiMsg.Event(ChatEvent.ReasoningDelta { text: "first\nsecond"  }))
+        assert !block_expanded(s.transcript[0])
+        s.update( UiMsg.Event(ChatEvent.ToolCall { name: "$", args: "pwd" , index: 0 }))
+        assert s.transcript[0].is_thinking() && !block_expanded(s.transcript[0])
+        assert visible_transcript_len_w(s.transcript, 0) == 6 // finished collapsed thinking (padding + placeholder) + tool call (box padding + header)
+        let collapsed = draw_state(mut s, 40, 18)
+        assert collapsed.contains("Thought for") && !collapsed.contains("first") && !collapsed.contains("second line") && collapsed.contains("$ pwd")
+        assert s.toggle_thinking() && block_expanded(s.transcript[0])
+        assert visible_transcript_len_w(s.transcript, 0) == 7 // finished expanded thinking (padding + 2 lines) + tool call (box padding + header)
+        let app = draw_state(mut s, 40, 18)
+        assert app.contains("first") && app.contains("second")
+        assert s.toggle_thinking() && !block_expanded(s.transcript[0])
+    }
+}
+test "toggling off sticks when the block closes or a streamed call is replaced" {
+    provide { std.sys.Clock.Live } {
+
+        let s = State.new()
+        s.update( UiMsg.Event(ChatEvent.ReasoningStart { }))
+        s.update( UiMsg.Event(ChatEvent.ReasoningDelta { text: "first"  }))
+        assert s.toggle_thinking() && block_expanded(s.transcript[0])
+        assert s.toggle_thinking() && !block_expanded(s.transcript[0])
+        s.update( UiMsg.Event(ChatEvent.ToolCallDelta { name: "$", args: "pwd" , index: 0  }))
+        assert !block_expanded(s.transcript[0]) // close_thinking must not force expanded
+        assert !block_expanded(s.transcript[1]) // collapsed by default
+        assert s.toggle_tool_calls() && block_expanded(s.transcript[1])
+        s.update( UiMsg.Event(ChatEvent.ToolCallDelta { name: "$", args: "pwd -v" , index: 0  }))
+        assert block_expanded(s.transcript[1]) // streamed replacement must not force collapsed
+        s.update( UiMsg.Event(ChatEvent.ToolCall { name: "$", args: "pwd -v" , index: 0 }))
+        assert block_expanded(s.transcript[1])
+        s.update( UiMsg.Event(ChatEvent.ToolOutputDelta { text: "out"  }))
+        assert block_expanded(s.transcript[1])
+        s.update( UiMsg.Event(ChatEvent.ToolResult { name: "$", output: "out", ok: true }))
+        assert block_expanded(s.transcript[1])
+    }
+}
+test "Alt+T and Alt+O toggles affect all blocks, not just the first" {
+    provide { std.sys.Clock.Live } {
+
+        let s = State.new()
+        for _ in 0..2 {
+            s.update( UiMsg.Event(ChatEvent.ReasoningStart { }))
+            s.update( UiMsg.Event(ChatEvent.ReasoningDelta { text: "body\n"  }))
+            s.update( UiMsg.Event(ChatEvent.ReasoningEnd { }))
+            s.update( UiMsg.Event(ChatEvent.ToolCall { name: "$", args: "pwd" , index: 0 }))
+        }
+        s.update( UiMsg.Event(ChatEvent.ToolResult { name: "$", output: "one", ok: true }))
+        s.update( UiMsg.Event(ChatEvent.ToolResult { name: "$", output: "two", ok: true }))
+        let thinking_n: u64 = 0
+        for b in s.transcript.view_of() { if b is .Thinking { .. } { thinking_n += 1 } }
+        assert thinking_n == 2
+        assert !block_expanded(s.transcript[0]) && !block_expanded(s.transcript[2])
+        assert !block_expanded(s.transcript[1]) && !block_expanded(s.transcript[3]) // tool calls collapsed by default
+        assert s.toggle_thinking()
+        assert block_expanded(s.transcript[0]) && block_expanded(s.transcript[2])
+        assert s.toggle_thinking()
+        assert !block_expanded(s.transcript[0]) && !block_expanded(s.transcript[2])
+        assert s.toggle_tool_calls()
+        assert block_expanded(s.transcript[1]) && block_expanded(s.transcript[3])
+        assert s.toggle_tool_calls()
+        assert !block_expanded(s.transcript[1]) && !block_expanded(s.transcript[3])
+        // No blocks of a kind: no-op.
+        let empty = State.new()
+        assert !State.toggle_thinking(mut empty) && !State.toggle_tool_calls(mut empty)
+    }
+}
+test "draw uses phi palette: bg #1E2E3F, text #FFFFFF, tool calls #295439" {
+    provide { std.sys.Clock.Live } {
+
+        let s = State.new()
+        s.update( UiMsg.Event(ChatEvent.ReasoningStart { }))
+        s.update( UiMsg.Event(ChatEvent.ReasoningDelta { text: "thinking aloud"  }))
+        s.update( UiMsg.Event(ChatEvent.ToolCall { name: "$", args: "pwd" , index: 0 }))
+        assert s.toggle_thinking() // expand collapsed-by-default thinking to show text
+        let app = draw_state(mut s, 40, 13)
+        assert app.contains("thinking aloud")
+        assert BlockKind.style(.FinalOutput).bg == ui.tokens.PackedColor.hex(0x1e2e3fu32) && BlockKind.style(.ToolOk).bg == ui.tokens.PackedColor.hex(0x295439u32) && BlockKind.style(.FinalOutput).fg == ui.tokens.PackedColor.hex(0xffffffu32)
+    }
+}
+test "tool output is greyed out, header stays bright" {
+    provide { std.sys.Clock.Live } {
+
+        assert BlockKind.style(.ToolOk).body_fg == ui.tokens.PackedColor.hex(0xa8b0b8u32)
+        assert BlockKind.style(.ToolFail).body_fg == ui.tokens.PackedColor.hex(0xc9a3a3u32)
+        assert BlockKind.style(.ToolOk).fg == ui.tokens.PackedColor.hex(0xffffffu32)
+        let s = State.new()
+        s.update( UiMsg.Event(ChatEvent.ToolCall { name: "$", args: "pwd" , index: 0 }))
+        s.update( UiMsg.Event(ChatEvent.ToolResult { name: "$", output: "/home", ok: true }))
+        let app = draw_state(mut s, 40, 13)
+        assert app.contains("$ pwd")
+    }
+}
+test "multi-line tool call stays one box: body lines, not separate calls" {
+    provide { std.sys.Clock.Live } {
+
+        let s = State.new()
+        s.update( UiMsg.Event(ChatEvent.ToolCall { name: "$", args: "python3 <<'PY'\nprint(1)\nprint(2)\nPY" , index: 0 }))
+        assert s.transcript.len() == 1 && s.transcript[0].is_tool_call() && block_lines(s.transcript[0]) == ["$ python3 <<'PY'", "print(1)", "print(2)", "PY"]
+        assert visible_transcript_len_w(s.transcript, 0) == 6 // box padding (2) + 4 header/body rows
+        s.update( UiMsg.Event(ChatEvent.ToolResult { name: "$", output: "1\n2", ok: true }))
+        assert visible_transcript_len_w(s.transcript, 0) == 6 && match s.transcript[0] { .ToolCall { ok } => ok, _ => true } // output hidden while collapsed
+        let app = draw_state(mut s, 40, 18)
+        assert app.contains("$ python3 <<'PY'") && app.contains("print(1)") && app.contains("print(2)") && app.contains("PY") && app.contains("1")
+    }
+}
+test "collapsed tool call shows only the call, no output" {
+    provide { std.sys.Clock.Live } {
+
+        let s = State.new()
+        s.update( UiMsg.Event(ChatEvent.ToolCall { name: "$", args: "seq 1 7" , index: 0 }))
+        s.update( UiMsg.Event(ChatEvent.ToolResult { name: "$", output: "one\ntwo\nthree\nfour\nfive\nsix\nseven", ok: true }))
+        // Collapsed by default: only the call itself, no output rows and no ellipsis.
+        assert !block_expanded(s.transcript[0]) && visible_transcript_len_w(s.transcript, 0) == 3 // box padding (2) + call
+        let app = draw_state(mut s, 40, 24)
+        assert app.contains("$ seq 1 7") && !app.contains(" │ five") && !app.contains(" │ …")
+        // Expanded: full output, no ellipsis.
+        assert s.toggle_tool_calls() && block_expanded(s.transcript[0]) && visible_transcript_len_w(s.transcript, 0) == 10 // box padding (2) + call + 7 output rows
+        let app = draw_state(mut s, 40, 20)
+        assert app.contains("$ seq 1 7") && app.contains(" │ five") && !app.contains(" │ …")
+        // Toggling back collapses again.
+        assert s.toggle_tool_calls() && !block_expanded(s.transcript[0]) && visible_transcript_len_w(s.transcript, 0) == 3
+        // Exactly 5 lines: no ellipsis.
+        let exact = State.new()
+        State.update(mut exact, UiMsg.Event(ChatEvent.ToolCall { name: "$", args: "seq 1 5" , index: 0 }))
+        State.update(mut exact, UiMsg.Event(ChatEvent.ToolResult { name: "$", output: "one\ntwo\nthree\nfour\nfive", ok: true }))
+        assert visible_transcript_len_w(exact.transcript, 0) == 3 // collapsed by default
+        assert State.toggle_tool_calls(mut exact) && visible_transcript_len_w(exact.transcript, 0) == 8 // box padding (2) + call + 5 output rows
+        let app2 = draw_state(mut exact, 60, 20)
+        assert app2.contains("five") && !app2.contains(" │ …")
+    }
+}
+test "draw follows tail while thinking streams, and snaps on actual output" {
+    provide { std.sys.Clock.Live } {
+
+        let s = State.new()
+        push_l_lines(mut s.transcript)
+        let app = draw_state(mut s, 40, 12)
+        assert s.scroll_offset == 7 && s.following && s.view_h == 5
+        // Thinking streams in: following stays engaged and chases the new tail.
+        s.update( UiMsg.Event(ChatEvent.ReasoningStart { }))
+        s.update( UiMsg.Event(ChatEvent.ReasoningDelta { text: "thinking 1\nthinking 2\nthinking 3\n"  }))
+        assert !s.transcript.is_empty() && s.transcript[s.transcript.len() - 1] is .Thinking { .. }
+        redraw(mut app, mut s)
+        assert s.scroll_offset == visible_transcript_len_w(s.transcript, 0) - s.view_h.to_u64() && s.following
+        // First actual output closes the block and snaps to the new tail.
+        s.update( UiMsg.Reply { text: "answer" })
+        assert s.transcript.is_empty() || !(s.transcript[s.transcript.len() - 1] is .Thinking { .. })
+        redraw(mut app, mut s)
+        assert s.scroll_offset == visible_transcript_len_w(s.transcript, 0) - s.view_h.to_u64() && s.following && app.contains("answer")
+    }
+}
+test "content deltas stream as FinalOutput lines and final Reply is not duplicated" {
+    provide { std.sys.Clock.Live } {
+
+        let s = State.new()
+        s.busy = true
+        s.update( UiMsg.Event(ChatEvent.ReasoningStart { }))
+        s.update( UiMsg.Event(ChatEvent.ReasoningDelta { text: "thinking\n"  }))
+        s.update( UiMsg.Event(ChatEvent.ContentDelta { text: "hel"  }))
+        assert s.busy && s.transcript[s.transcript.len() - 1] is .Answer { .. } && block_lines(s.transcript[s.transcript.len() - 1]) == ["hel"] && s.transcript[0].is_thinking()
+        s.update( UiMsg.Event(ChatEvent.ContentDelta { text: "lo\nworld"  }))
+        assert block_lines(s.transcript[s.transcript.len() - 1]) == ["hello", "world"]
+        let n = s.transcript.len()
+        s.update( UiMsg.Reply { text: "hello\nworld" })
+        assert !s.busy && s.transcript.len() == n
+    }
+}
+test "append_reasoning_delta drops blank lines between thinking sentences" {
+    let blocks: Vec<Block> = []
+    let open = append_reasoning_delta(mut blocks, "first sentence\n\n", false, true)
+    let _ = append_reasoning_delta(mut blocks, "second sentence\n", open, true)
+    assert blocks.len() == 1 && block_lines(blocks[0]) == ["first sentence", "second sentence"]
+}
+
+test "user ask is its own padded block" {
+    let s = State.new()
+    push_user_prompt(mut s.transcript, "hello\nworld")
+    assert s.transcript[0] is .UserPrompt { .. } && block_lines(s.transcript[0]) == ["hello", "world"]
+    assert visible_transcript_len_w(s.transcript, 0) == 4 // box padding (2) + 2 lines
+    let app = draw_state(mut s, 40, 18)
+    assert app.contains("hello") && app.contains("world")
+    assert app.ansi_str().contains("48;2;59;47;90") // user box background
+}
+
+test "final output is a padded block without a distinct colour" {
+    provide { std.sys.Clock.Live } {
+
+        let s = State.new()
+        s.update( UiMsg.Event(ChatEvent.ContentDelta { text: "hello\nworld"  }))
+        s.update( UiMsg.Reply { text: "hello\nworld" }) // streamed: not duplicated
+        assert visible_transcript_len_w(s.transcript, 0) == 4 // box padding (2) + 2 lines
+        let app = draw_state(mut s, 40, 18)
+        assert app.contains("hello") && app.contains("world")
+        // Plain background only: no user/tool/thinking box colour is emitted.
+        let ansi = app.ansi_str()
+        assert !ansi.contains("48;2;59;47;90") && !ansi.contains("48;2;41;84;57") && !ansi.contains("48;2;42;54;72")
+    }
+}
+test "reasoning text is gray" {
+    provide { std.sys.Clock.Live } {
+
+        assert BlockKind.style(.Thinking).fg == ui.tokens.PackedColor.hex(0x808080u32)
+        assert BlockKind.style(.FinalOutput).fg == ui.tokens.PackedColor.hex(0xffffffu32)
+        let s = State.new()
+        s.update( UiMsg.Event(ChatEvent.ReasoningStart { }))
+        s.update( UiMsg.Event(ChatEvent.ReasoningDelta { text: "thinking aloud"  }))
+        assert s.toggle_thinking() // expand collapsed-by-default thinking to show text
+        let app = draw_state(mut s, 40, 16)
+        assert app.contains("thinking aloud")
+    }
+}
+test "block_style is the single layout table" {
+    assert BlockKind.style(.Thinking).pad_y == 1 && BlockKind.style(.Thinking).body_prefix == ""
+    assert BlockKind.style(.ToolOk).bold_bracket
+    assert BlockKind.style(.ToolOk).bg != BlockKind.style(.ToolFail).bg
+    assert BlockKind.style(.UserPrompt).first_prefix == "" && !BlockKind.style(.FinalOutput).bold_bracket
+    // Reasoning lines are all regular rows: no nested body prefix.
+}
+
+test "consecutive tool calls drop bottom padding of all but the last" {
+    provide { std.sys.Clock.Live } {
+
+        let s = State.new()
+        for name in ["one", "two", "three"] {
+            s.update( UiMsg.Event(ChatEvent.ToolCall { name: "$", args: name.clone() , index: 0 }))
+            s.update( UiMsg.Event(ChatEvent.ToolResult { name: "$", output: name.clone(), ok: true }))
+        }
+        // Collapsed by default: header only; only the last call keeps bottom padding:
+        // 2 non-last * (top 1 + header) + last (2 + header) = 7.
+        assert visible_transcript_len_w(s.transcript, 0) == 7
+        let app = draw_state(mut s, 40, 20)
+        assert app.contains("$ one") && app.contains("$ two") && app.contains("$ three")
+        // Rendered rows: top pad, header, output, (next block's) top pad, header, ...
+        // Only bottom pads are dropped, so the first block still gets its top pad
+        // and each repeated block is separated by exactly one blank row.
+        assert !app.row(0).contains("$ ") && app.row(1).contains("$ one")
+        assert app.row(3).contains("$ two") && app.row(5).contains("$ three")
+    }
+}
+test "tool output deltas stream into the box and ToolResult is not duplicated" {
+    provide { std.sys.Clock.Live } {
+
+        let s = State.new()
+        s.update( UiMsg.Event(ChatEvent.ToolCall { name: "$", args: "echo hi" , index: 0 }))
+        s.update( UiMsg.Event(ChatEvent.ToolOutputDelta { text: "he"  }))
+        s.update( UiMsg.Event(ChatEvent.ToolOutputDelta { text: "llo\n"  }))
+        assert s.transcript[s.transcript.len() - 1].is_tool_call()
+        let n = s.transcript.len()
+        s.update( UiMsg.Event(ChatEvent.ToolResult { name: "$", output: "hello\n", ok: true }))
+        assert s.transcript.len() == n && match s.transcript[0] { .ToolCall { ok } => ok, _ => true }
+    }
+}
+test "prompt input is multi-line: shift+enter inserts, plain enter submits, height grows" {
+    let jobs: std.sync.Channel<Job> = std.sync.Channel.new<Job>(4)
+    let sink = jobs.sink()
+    let s = State.new()
+    assert s.input.handle_key(tui.KeyEvent { code: 'a' }) is .Changed
+    assert s.input.handle_key(tui.KeyEvent { code: terminal.KEY_ENTER, mods: terminal.MOD_SHIFT }) is .Changed
+    assert s.input.handle_key(tui.KeyEvent { code: 'b' }) is .Changed
+    assert s.input.text() == "a\nb" && input_rows(s.input.line_count()) == 2
+    assert s.input.handle_key(tui.KeyEvent { code: terminal.KEY_ENTER }) is .Submit
+    // on_event routes plain Enter through Submit; the two-line prompt is one Job.
+    let s2 = State.new()
+    s2.input.set_text("first\nsecond")
+    assert State.on_event(mut s2, terminal.Event.Key { code: terminal.KEY_ENTER, mods: 0, kind: terminal.KEY_PRESS }, [], sink) is .Redraw
+    assert jobs.try_recv() is .Ok(.Prompt { text }) && text == "first\nsecond"
+    assert s2.transcript[0] is .UserPrompt { .. } && block_lines(s2.transcript[0]) == ["first", "second"]
+    std.sync.Sink.release(move sink)
+    let _ = std.sync.Channel.into_vec(move jobs)
+}
+
+test "input_rows caps growth and viewport reserves the input height" {
+    assert input_rows(0) == 1 && input_rows(1) == 1 && input_rows(3) == 3
+    assert input_rows(100) == INPUT_MAX_ROWS
+    assert scroll_viewport_h(9, 1) == 2 && scroll_viewport_h(10, 1) == 3 && scroll_viewport_h(12, 1) == 5 && scroll_viewport_h(4, 2) == 0
+}
+
+test "blank line in streamed output is its own row, not embedded in previous line" {
+    provide { std.sys.Clock.Live } {
+
+        let s = State.new()
+        s.update( UiMsg.Event(ChatEvent.ContentDelta { text: "one\n\ntwo"  }))
+        assert s.transcript.len() == 1 && block_lines(s.transcript[0]) == ["one", "", "two"]
+        assert visible_transcript_len_w(s.transcript, 0) == 5 // 2 padding + 3 rows
+    }
+}
+test "visible length counts a thinking block with no body as just padding" {
+    provide { std.sys.Clock.Live } {
+
+        let s = State.new()
+        s.update( UiMsg.Event(ChatEvent.ReasoningStart { }))
+        assert visible_transcript_len_w(s.transcript, 0) == 3 // top+bottom pad + spinner row, no body yet
+    }
+}
+test "draw follows tail while the tail is still thinking" {
+    provide { std.sys.Clock.Live } {
+
+        let s = State.new()
+        s.update( UiMsg.Event(ChatEvent.ReasoningStart { }))
+        s.update( UiMsg.Event(ChatEvent.ReasoningDelta { text: "one\ntwo\nthree\nfour\nfive\nsix\nseven\neight\nnine\nten"  }))
+        let app = draw_state(mut s, 40, 12)
+        assert s.following && s.scroll_offset == s.max_scroll_offset() && !app.contains("one") && app.contains("Thinking") && !app.contains("ten") // collapsed live: spinner only
+    }
+}
+test "PageDown snaps to the tail and re-engages following" {
+    let jobs: std.sync.Channel<Job> = std.sync.Channel.new<Job>(4)
+    let sink = jobs.sink()
+    let s = State.new()
+    push_l_lines(mut s.transcript)
+    s.view_h = 2
+    s.scroll_offset = 0
+    assert s.on_event( terminal.Event.Key { code: terminal.KEY_PAGE_DOWN, mods: 0, kind: terminal.KEY_PRESS }, [], sink) is .Redraw
+    assert s.scroll_offset == 10 && s.following
+    // Already at the tail: no redraw needed.
+    assert s.on_event( terminal.Event.Key { code: terminal.KEY_PAGE_DOWN, mods: 0, kind: terminal.KEY_PRESS }, [], sink) is .None
+    std.sync.Sink.release(move sink)
+    let _ = std.sync.Channel.into_vec(move jobs)
+}
+
+test "submit /new clears transcript and resets state, blocked while busy" {
+    provide { std.sys.Clock.Live } {
+
+        let jobs: std.sync.Channel<Job> = std.sync.Channel.new<Job>(4)
+        let sink = jobs.sink()
+        let s = State.new()
+        push_final_output(mut s.transcript, "old\n")
+        s.update( UiMsg.Event(ChatEvent.ReasoningStart { }))
+        s.input.set_text("/new")
+        s.submit( sink)
+        assert s.transcript.len() > 1 && match s.transcript[0] { .Welcome { lines } => lines[0].clone(), _ => "" }.contains("██████") && block_lines(s.transcript[s.transcript.len() - 1])[block_lines(s.transcript[s.transcript.len() - 1]).len() - 1] == "ctrl-c       quit" && !s.thinking_open && s.scroll_offset == 0 && s.following
+        match jobs.try_recv() { .Ok(job) => assert job is .New, _ => assert false }
+        s.busy = true
+        s.input.set_text("/new")
+        s.submit( sink)
+        assert block_lines(s.transcript[s.transcript.len() - 1]) == ["phi: busy, try again"]
+        match jobs.try_recv() { .Err(std.sync.TryRecvError.Empty) => (), _ => assert false }
+        std.sync.Sink.release(move sink)
+        let _ = std.sync.Channel.into_vec(move jobs)
+    }
+}
+test "status line shows endpoint, model, and busy state" {
+    provide { std.sys.Clock.Live } {
+
+        assert status_line(Config.default(), false, .None, 0, 0) == "● http://127.0.0.1:8080/v1/chat/completions · model: muse-glimmer-1.5-30b · idle · ctx —"
+        let cfg = Config.default()
+        cfg.model = "other-model"
+        assert status_line(cfg, true, .Some(Usage { prompt_tokens: 12300, completion_tokens: 400, total_tokens: 12700 }), 12300, 400).contains("ctx 12.3k / 131k (9%) · session ↑12.3k ↓400")
+        let s = State.new()
+        assert s.cfg.model == DEFAULT_MODEL && status_line(s.cfg, s.busy, s.last_usage, s.session_prompt_tokens, s.session_completion_tokens).contains("idle")
+        s.update( UiMsg.Event(ChatEvent.Usage { usage: Usage { prompt_tokens: 1000, completion_tokens: 10, total_tokens: 1010 } }))
+        assert s.last_usage is .Some(u) && u.prompt_tokens == 1000 && s.session_prompt_tokens == 1000 && s.session_completion_tokens == 10
+    }
+}
+test "tui shortcuts are one line per key" {
+    let text = tui_shortcuts_text()
+    assert !text.contains("Keys:") && !text.contains("\n ") && text.contains("enter") && text.contains("shift+enter") && text.contains("pgup/pgdn") && text.contains("alt+t") && text.contains("alt+o") && text.contains("ctrl-c")
+}
+
+test "push_welcome renders logo and shortcuts as padded blocks" {
+    let s = State.new()
+    s.push_welcome()
+    assert s.transcript[0] is .Welcome { .. } && s.transcript[s.transcript.len() - 1] is .Shortcuts { .. }
+    assert BlockKind.style(.Welcome).pad_y == 0 && BlockKind.style(.Shortcuts).pad_y == 0
+    let app = draw_state(mut s, 60, 30)
+    assert app.contains("ctrl-c") && app.contains("phi 0.1.0")
+    assert visible_transcript_len_w(s.transcript, 0) == block_lines(s.transcript[0]).len() + block_lines(s.transcript[1]).len() // no vertical padding between welcome and shortcuts
+}
+
+test "ToolCallDelta replaces its in-progress block, final ToolCall settles it" {
+    provide { std.sys.Clock.Live } {
+
+        let s = State.new()
+        s.update( UiMsg.Event(ChatEvent.ToolCallDelta { name: "$", args: "python3 -c '" , index: 0  }))
+        assert s.transcript.len() == 1 && s.transcript[0].is_tool_call()
+        s.update( UiMsg.Event(ChatEvent.ToolCallDelta { name: "$", args: "python3 -c 'x'\nprint(x)" , index: 0  }))
+        // One block, not stacked duplicates: header + one body line.
+        assert s.transcript.len() == 1 && block_lines(s.transcript[0]) == ["$ python3 -c 'x'", "print(x)"]
+        s.update( UiMsg.Event(ChatEvent.ToolCall { name: "$", args: "python3 -c 'x'\nprint(x)" , index: 0 }))
+        assert s.transcript.len() == 1 && s.streamed_indexes.is_empty()
+    }
+}
+test "toggle normalizes mixed blocks and applies to future blocks" {
+    provide { std.sys.Clock.Live } {
+
+        let s = State.new()
+        s.update( UiMsg.Event(ChatEvent.ReasoningStart { }))
+        s.update( UiMsg.Event(ChatEvent.ReasoningDelta { text: "one"  }))
+        assert s.toggle_thinking() && block_expanded(s.transcript[0])
+        assert s.toggle_thinking() && !block_expanded(s.transcript[0])
+        // New thinking block must start collapsed, matching the toggle.
+        s.update( UiMsg.Event(ChatEvent.ToolCall { name: "$", args: "pwd" , index: 0 }))
+        s.update( UiMsg.Event(ChatEvent.ReasoningStart { }))
+        s.update( UiMsg.Event(ChatEvent.ReasoningDelta { text: "two"  }))
+        assert !block_expanded(s.transcript[2])
+        assert s.toggle_thinking() && block_expanded(s.transcript[0]) && block_expanded(s.transcript[2])
+        assert !block_expanded(s.transcript[1]) // collapsed by default
+        assert s.toggle_tool_calls() && block_expanded(s.transcript[1])
+        s.update( UiMsg.Event(ChatEvent.ToolCall { name: "$", args: "pwd" , index: 0 }))
+        assert block_expanded(s.transcript[3])
+        assert s.toggle_tool_calls() && !block_expanded(s.transcript[1]) && !block_expanded(s.transcript[3])
+    }
+}
+test "tool call renders as a plain block" {
+    provide { std.sys.Clock.Live } {
+
+        let s = State.new()
+        s.update( UiMsg.Event(ChatEvent.ToolCall { name: "$", args: "pwd", index: 0 }))
+        assert s.transcript.len() == 1 && s.transcript[0].is_tool_call() && block_lines(s.transcript[0]).len() == 1 && block_lines(s.transcript[0])[0].contains("$ pwd")
+        s.update( UiMsg.Event(ChatEvent.ToolResult { name: "$", output: "final answer", ok: true }))
+        assert s.transcript.len() == 1 && match s.transcript[0] { .ToolCall { ok, .. } => ok, _ => false }
+        assert s.toggle_tool_calls() // expand collapsed default to show output
+        let app = draw_state(mut s, 40, 16)
+        assert app.contains("$ pwd") && app.contains("final answer")
+    }
+}
+test "long final answer lines wrap instead of overflowing" {
+    provide { std.sys.Clock.Live } {
+
+        let s = State.new()
+        s.update( UiMsg.Event(ChatEvent.ContentDelta { text: "word word word word word word word word word word word word word word word word"  }))
+        let app = draw_state(mut s, 40, 18)
+        assert app.contains("word word") && visible_transcript_len_w(s.transcript, 40) > 4
+    }
+}
+test "Failed renders as final output" {
+    provide { std.sys.Clock.Live } {
+
+        let s = State.new()
+        s.busy = true
+        s.update( UiMsg.Failed { text: "boom" })
+        assert !s.busy && block_lines(s.transcript[s.transcript.len() - 1]) == ["phi: boom"]
+    }
+}
+test "parallel ToolCallDeltas keep separate blocks and finals settle by index" {
+    provide { std.sys.Clock.Live } {
+
+        let s = State.new()
+        s.update( UiMsg.Event(ChatEvent.ToolCallDelta { name: "$", args: "one", index: 0 }))
+        s.update( UiMsg.Event(ChatEvent.ToolCallDelta { name: "$", args: "two", index: 1 }))
+        s.update( UiMsg.Event(ChatEvent.ToolCallDelta { name: "$", args: "one done", index: 0 }))
+        s.update( UiMsg.Event(ChatEvent.ToolCallDelta { name: "$", args: "two done", index: 1 }))
+        assert s.transcript.len() == 2 && block_lines(s.transcript[0]) == ["$ one done"] && block_lines(s.transcript[1]) == ["$ two done"]
+        s.update( UiMsg.Event(ChatEvent.ToolCall { name: "$", args: "one done", index: 0 }))
+        assert s.transcript.len() == 2 && s.streamed_indexes == [1] && block_lines(s.transcript[0]) == ["$ one done"] && block_lines(s.transcript[1]) == ["$ two done"]
+        s.update( UiMsg.Event(ChatEvent.ToolCall { name: "$", args: "two done", index: 1 }))
+        assert s.transcript.len() == 2 && s.streamed_indexes.is_empty()
+    }
+}
+priv fn block_output(b: Block) -> Vec<str> { match b { .ToolCall { output, .. } => output.clone(), _ => [] } }
+priv fn block_ok(b: Block) -> bool { match b { .ToolCall { ok, .. } => ok, _ => false } }
+test "4 parallel tool calls: each ToolResult lands on its own block and toggles independently" {
+    provide { std.sys.Clock.Live } {
+
+        let s = State.new()
+        for i: u64 in 0..4 {
+            s.update( UiMsg.Event(ChatEvent.ToolCall { name: "$", args: "agent $i", index: i }))
+        }
+        assert s.transcript.len() == 4 && s.pending_tool_calls == [0, 1, 2, 3]
+        for i: u64 in 0..4 {
+            s.update( UiMsg.Event(ChatEvent.ToolResult { name: "$", output: "result $i", ok: i != 2 }))
+        }
+        assert s.pending_tool_calls.is_empty()
+        for i: u64 in 0..4 {
+            assert block_output(s.transcript[i]) == ["result $i"]
+            assert block_ok(s.transcript[i]) == (i != 2)
+            assert block_lines(s.transcript[i]) == ["$ agent $i"]
+        }
+        for i: u64 in 0..4 { assert !block_expanded(s.transcript[i]) && block_output(s.transcript[i]) == ["result $i"] } // collapsed by default
+        assert s.toggle_tool_calls()
+        for i: u64 in 0..4 { assert block_expanded(s.transcript[i]) && block_output(s.transcript[i]) == ["result $i"] }
+        assert s.toggle_tool_calls()
+        for i: u64 in 0..4 { assert !block_expanded(s.transcript[i]) && block_output(s.transcript[i]) == ["result $i"] }
+    }
+}
+
+test "live thinking shows first line and spinner, finished collapsed shows duration" {
+    provide { std.sys.Clock.Live } {
+        assert spinner_frame(0) == "-" && spinner_frame(1) == "|" && spinner_frame(2) == "/" && spinner_frame(3) == "\\" && spinner_frame(4) == "-"
+        assert thinking_placeholder(.Some(1_000_000_000)) == "Thought for 1 second"
+        assert thinking_placeholder(.Some(3_000_000_000)) == "Thought for 3 seconds"
+        assert thinking_placeholder(.None) == "*thinking*"
+        let s = State.new()
+        s.update( UiMsg.Event(ChatEvent.ReasoningStart { }))
+        s.update( UiMsg.Event(ChatEvent.ReasoningDelta { text: "first line\nsecond line\n"  }))
+        let live = draw_state(mut s, 40, 18) // collapsed by default: spinner only
+        assert !live.contains("first line") && !live.contains("second line") && live.contains("Thinking")
+        assert s.toggle_thinking() && block_expanded(s.transcript[0])
+        let expanded = draw_state(mut s, 40, 18)
+        assert expanded.contains("first line") && expanded.contains("second line") && !expanded.contains("Thinking")
+        s.update( UiMsg.Event(ChatEvent.ToolCall { name: "$", args: "pwd" , index: 0 }))
+        assert s.toggle_thinking() && !block_expanded(s.transcript[0])
+        let done = draw_state(mut s, 40, 18)
+        assert done.contains("Thought for") && !done.contains("second line") && done.contains("$ pwd")
+    }
+}
+
+test "collapsed live thinking shows only the spinner, no first line" {
+    provide { std.sys.Clock.Live } {
+        let s = State.new()
+        s.update( UiMsg.Event(ChatEvent.ReasoningStart { }))
+        s.update( UiMsg.Event(ChatEvent.ReasoningDelta { text: "first line\nsecond line\n"  }))
+        assert !block_expanded(s.transcript[0]) // collapsed by default
+        assert visible_transcript_len_w(s.transcript, 0) == 3 // box padding (2) + spinner row only
+        let app = draw_state(mut s, 40, 18)
+        assert !app.contains("first line") && !app.contains("second line") && app.contains("Thinking")
+        assert s.toggle_thinking() && block_expanded(s.transcript[0])
+        assert visible_transcript_len_w(s.transcript, 0) == 4 // box padding (2) + 2 lines, no spinner row
+        let expanded = draw_state(mut s, 40, 18)
+        assert expanded.contains("first line") && expanded.contains("second line") && !expanded.contains("Thinking")
+    }
+}

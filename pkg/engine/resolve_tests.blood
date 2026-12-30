@@ -1,0 +1,18 @@
+namespace phi
+
+test "apply_advertised keeps defaults when nothing advertised" {
+    let cfg = apply_advertised(Config.default(), .None)
+    let d = Config.default()
+    assert cfg.model == d.model && cfg.port == d.port && cfg.context_window == d.context_window
+}
+
+test "apply_advertised takes advertised model and context" {
+    let cfg = apply_advertised(Config.default(), .Some(ModelInfo { id: .Some("advertised"), context_window: .Some(4096) }))
+    assert cfg.model == "advertised" && cfg.context_window == 4096 && cfg.port == DEFAULT_LLM_PORT
+}
+
+test "apply_advertised ignores empty id and zero context" {
+    let cfg = apply_advertised(Config.default(), .Some(ModelInfo { id: .Some(""), context_window: .Some(0) }))
+    let d = Config.default()
+    assert cfg.model == d.model && cfg.context_window == d.context_window
+}

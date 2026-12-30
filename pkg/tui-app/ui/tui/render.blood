@@ -1,0 +1,111 @@
+namespace phi
+
+priv fn bg_color() -> ui.tokens.PackedColor { ui.tokens.PackedColor.hex(0x1e2e3fu32) }
+priv fn fg_color() -> ui.tokens.PackedColor { ui.tokens.PackedColor.hex(0xffffffu32) }
+
+/// Dark theme re-skinned: every surface `#1E2E3F`, main text `#FFFFFF`.
+/// Secondary text keeps its `dim` treatment, so it still reads as quieter.
+/// Installed per frame in `draw` (the harness also starts from Dark), so
+/// `run_tui` needs no custom `Runtime` theme.
+pub fn phi_theme(depth: std.sys.ColorDepth) -> tui.Theme {
+    let t = tui.Theme.dark(depth)
+    t.sunken = bg_color()
+    t.base = bg_color()
+    t.raised = bg_color()
+    t.overlay = bg_color()
+    t.selected = bg_color()
+    t.text = tui.InkPen { foreground: fg_color(), attributes: 0 }
+    t.title = tui.InkPen { foreground: fg_color(), attributes: 0 }
+    t.quiet = tui.InkPen { foreground: fg_color(), attributes: 0 }
+    t.faint = tui.InkPen { foreground: fg_color(), attributes: 0 }
+    t
+}
+
+
+/// Render one block: `header` rows (first row may carry `first_prefix` /
+/// bold bracket), then `body` rows under `body_prefix`, capped at the
+priv fn draw_header_rows(mut v: tui.View<UiMsg>, style: BlockStyle, header: Vec<str>) {
+    for h: u64 in 0..header.len() {
+        if h == 0 && style.bold_bracket {
+            let text = header[0]
+            let close = try { text.find(" ")? } catch { std.NotFound { .. } => text.len() }
+            v.rich(width: .Fill, wrap: true, background: style.bg, foreground: style.fg) { v =>
+                v.span(text[0..close].clone(), bold: true)
+                if close < text.len() { v.span(text[close..].clone()) }
+            }
+        } else if h == 0 && !style.first_prefix.is_empty() {
+            v.rich(width: .Fill, wrap: true, background: style.bg, foreground: style.fg) { v =>
+                v.span(style.first_prefix.clone(), bold: true)
+                v.span(header[0].clone())
+            }
+        } else {
+            v.text_untrusted(header[h], .{ foreground: style.fg, background: style.bg, width: .Fill, wrap: true })
+        }
+    }
+}
+
+pub fn draw_block(mut v: tui.View<UiMsg>, style: BlockStyle, header: Vec<str>, body: Vec<str>, bottom_pad: bool) {
+    // Vertical padding is asymmetric: the top pad always stays (it separates
+    // this block from the one above, including the first of a repeated run);
+    // only the bottom pad is dropped when a same-type block follows, so a
+    // repeated run carries one blank row between blocks, not two. Using
+    // `.xy` here would zero both sides and strip the first block's top pad.
+    v.box(width: .Fill, background: style.bg, padding: .{ top: style.pad_y, bottom: if bottom_pad { style.pad_y } else { 0 }, left: style.pad_x, right: style.pad_x }) { v =>
+        v.col(width: .Fill) { v =>
+            draw_header_rows(mut v, style, header)
+            for line in body.view_of() {
+                v.text_untrusted("${style.body_prefix}${line}", .{ dim: style.body_prefix != "", foreground: style.body_fg, background: style.bg, width: .Fill, wrap: true })
+            }
+        }
+    }
+}
+
+/// Thinking block: raw text only, no `[thinking]` header — every line is a
+/// regular row (no body prefix / nesting). While still open and expanded,
+/// all streamed lines are shown; when collapsed only a `Thinking` spinner
+/// row is shown. Once finished and collapsed, the whole block is replaced
+/// by `Thought for {n} seconds`.
+priv fn draw_thinking_block(mut v: tui.View<UiMsg>, body: Vec<str>, expanded: bool, open: bool, elapsed_ns: Option<u64>, frame: u64, bottom_pad: bool) {
+    if open && expanded {
+        draw_block(mut v, BlockKind.style(.Thinking), body, [], bottom_pad)
+    } else if open {
+        draw_block(mut v, BlockKind.style(.Thinking), [], ["${spinner_frame(frame)} Thinking"], bottom_pad)
+    } else if expanded {
+        draw_block(mut v, BlockKind.style(.Thinking), body, [], bottom_pad)
+    } else {
+        draw_block(mut v, BlockKind.style(.Thinking), [thinking_placeholder(elapsed_ns)], [], bottom_pad)
+    }
+}
+
+pub fn State.draw(mut s: State, mut v: tui.View<UiMsg>) {
+    if s.thinking_open && !s.thinking_expanded { s.spinner_frame += 1 }
+    v.theme = phi_theme(v.theme.depth)
+    let placeholder = if s.busy { "working…" } else { "ask phi, ! <cmd>, or exit" }
+    s.input_h = input_rows(s.input.line_count())
+    s.input.sync_scroll(v.width(), s.input_h)
+    s.view_h = scroll_viewport_h(v.height(), s.input_h)
+    s.view_w = v.width()
+    if s.following { s.scroll_offset = s.max_scroll_offset() } else { s.clamp_scroll() }
+    let blocks = s.transcript.clone()
+    let offset = s.scroll_offset
+    v.col_keyed("root", width: .Fill, height: .Fill, gap: 1, background: bg_color()) { v =>
+        v.scroll("transcript", width: .Fill, height: .Fill, offset_y: offset) { v =>
+            for i: u64 in 0..blocks.len() {
+                match blocks[i] {
+                    .Thinking { lines, expanded, open, elapsed_ns } => draw_thinking_block(mut v, lines, expanded, open, elapsed_ns, s.spinner_frame, bottom_pad(blocks, i)),
+                    .ToolCall { header, output, expanded, ok } => {
+                        let body: Vec<str> = []
+                        if expanded { for line in output.view_of() { body.push(line.clone()) } }
+                        draw_block(mut v, BlockKind.style(if ok { .ToolOk } else { .ToolFail }), header, body, bottom_pad(blocks, i))
+                    },
+                    .UserPrompt { lines } => draw_block(mut v, BlockKind.style(.UserPrompt), lines, [], bottom_pad(blocks, i)),
+                    .Answer { lines } => draw_block(mut v, BlockKind.style(.FinalOutput), lines, [], bottom_pad(blocks, i)),
+                    .Welcome { lines } => draw_block(mut v, BlockKind.style(.Welcome), lines, [], bottom_pad(blocks, i)),
+                    .Shortcuts { lines } => draw_block(mut v, BlockKind.style(.Shortcuts), lines, [], bottom_pad(blocks, i)),
+                }
+            }
+        }
+        tui.text_input_themed(mut v, "input", mut s.input, placeholder, height: .fixed(s.input_h))
+        v.text(status_line(s.cfg, s.busy, s.last_usage, s.session_prompt_tokens, s.session_completion_tokens), .{ dim: true, foreground: fg_color(), background: bg_color() })
+    }
+}

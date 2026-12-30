@@ -1,0 +1,14 @@
+namespace phi
+
+test "LlmError taxonomy has exactly the two front-end-facing variants" {
+    let unreachable: LlmError = .Unreachable
+    let bad: LlmError = .BadResponse
+    assert unreachable is .Unreachable
+    assert bad is .BadResponse
+    // Exhaustive match over the taxonomy (same shape front ends use).
+    let label = match unreachable {
+        .Unreachable => "unreachable",
+        .BadResponse => "bad response",
+    }
+    assert label == "unreachable"
+}

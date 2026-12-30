@@ -1,0 +1,21 @@
+namespace phi
+
+pub const VERSION: str = "0.1.0"
+pub const DEFAULT_MODEL: str = "muse-glimmer-1.5-30b"
+pub const DEFAULT_LLM_PORT: u16 = 8080
+pub const DEFAULT_MAX_ROUNDS: u64 = 100
+pub const DEFAULT_CONTEXT_WINDOW: u64 = 131072
+
+pub struct Config {
+    model: str,
+    port: u16,
+    max_rounds: u64,
+    context_window: u64,
+}
+
+pub fn Config.default() -> Config {
+    Config { model: DEFAULT_MODEL, port: DEFAULT_LLM_PORT, max_rounds: DEFAULT_MAX_ROUNDS, context_window: DEFAULT_CONTEXT_WINDOW }
+}
+
+/// Display form of the chat endpoint; transport builds its own request line from `cfg.port`.
+pub fn Config.llm_endpoint(cfg: Config) -> str { "http://127.0.0.1:${cfg.port}/v1/chat/completions" }

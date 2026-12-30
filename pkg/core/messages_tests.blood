@@ -1,0 +1,11 @@
+namespace phi
+
+test "wire shapes encode ToolCall and ChatMessage fields" {
+    let call = ToolCall { id: "c1", type: "function", function: ToolFunctionCall { name: "$", arguments: "{\"command\":\"pwd\"}" } }
+    let encoded = std.json.encode(call)
+    assert encoded.contains("\"id\":\"c1\"") && encoded.contains("\"type\":\"function\"") && encoded.contains("\"name\":\"$\"")
+    let msg = ChatMessage { role: "tool", content: .Some("out"), tool_call_id: .Some("c1"), name: .Some("$") }
+    let m = std.json.encode(msg)
+    assert m.contains("\"role\":\"tool\"") && m.contains("\"tool_call_id\":\"c1\"") && m.contains("\"name\":\"$\"")
+    assert std.json.encode(ChatMessage { role: "user", content: .Some("hi") }) == "{\"role\":\"user\",\"content\":\"hi\"}"
+}

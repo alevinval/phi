@@ -1,0 +1,19 @@
+namespace phi
+/// Resolve once in the composition root; front ends only pass Config down.
+/// Fixed defaults, refined by what the server advertises, falling back to
+/// the defaults if it is unreachable.
+pub fn resolve_config() -> Config needs { std.sys.Net } {
+    let advertised: Option<ModelInfo> = try { fetch_model_info(DEFAULT_LLM_PORT)? } catch { std.sys.IoError { .. } | std.Malformed { .. } | std.NotFound { .. } | std.json.Bad { .. } => .None }
+    apply_advertised(Config.default(), advertised)
+}
+
+/// Pure advertised-info step, split from `resolve_config` so it is testable
+/// without Net. Only positive context windows and non-empty ids apply.
+priv fn apply_advertised(base: Config, advertised: Option<ModelInfo>) -> Config {
+    let cfg = base.clone()
+    if advertised is .Some(info) {
+        if info.id is .Some(m) && !m.is_empty() { cfg.model = m.clone() }
+        if info.context_window is .Some(n) && n > 0 { cfg.context_window = n }
+    }
+    cfg
+}

@@ -1,0 +1,58 @@
+namespace phi
+
+/// Plain-text rendering of one reasoning block, as emitted by `chat_events`
+/// front ends that have no styled transcript (the piped REPL): just the raw
+/// text, non-empty lines only, ending with a newline so the next output
+/// starts on a fresh line.
+priv fn reasoning_text(ev: ChatEvent) -> Option<str> {
+    match ev {
+        .ReasoningStart | .ReasoningEnd => .Some(""),
+        .ReasoningDelta { text } | .ToolOutputDelta { text } => .Some(text.clone()),
+        _ => .None, // ContentDelta: final return value is printed once by run_prompt
+    }
+}
+priv fn print_reasoning(ev: ChatEvent) needs { std.sys.Stdio } {
+    let Some(out) = reasoning_text(ev) else { return }
+    try { std.sys.Stdio.write_out(out)? } catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("phi: write failed") }
+}
+
+priv fn write_llm_error(e: LlmError) -> i32 needs { std.sys.Stdio } {
+    try { std.sys.Stdio.write_out("phi: ${LlmError.text(e)}\n")? } catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("phi: write failed") }
+    1
+}
+
+pub fn run_single(cfg: Config, prompt: str) -> i32 needs { std.sys.Stdio, std.sys.Net, std.sys.Process, std.sys.Clock, std.tasks.Tasks, std.sys.Fs } fails { std.sys.IoError } {
+    let engine = Engine.new(cfg.clone())
+    defer engine.close()
+    try { std.sys.Stdio.write_out(engine.submit(prompt, print_reasoning)?)?; std.sys.Stdio.write_out("\n")?; 0 } catch {
+        phi.LlmError.Unreachable => write_llm_error(.Unreachable),
+        phi.LlmError.BadResponse => write_llm_error(.BadResponse),
+        _ => fail std.sys.IoError { kind: std.sys.IoKind.Other { code: -1 }, path: "" },
+    }
+}
+
+priv fn run_prompt(mut engine: Engine, text: str) needs { std.sys.Stdio, std.sys.Net, std.sys.Process, std.sys.Clock, std.tasks.Tasks, std.sys.Fs } fails { std.sys.IoError } {
+    try { std.sys.Stdio.write_out(engine.submit(text, print_reasoning)?)?; std.sys.Stdio.write_out("\n")? } catch {
+        phi.LlmError.Unreachable => { let _ = write_llm_error(.Unreachable) },
+        phi.LlmError.BadResponse => { let _ = write_llm_error(.BadResponse) },
+        _ => ?,
+    }
+}
+
+pub fn run_repl(cfg: Config) needs { std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Clock, std.tasks.Tasks, std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.io.TooLong } {
+    std.sys.Stdio.write_out(welcome_text(cfg))?
+    let engine = Engine.new(cfg.clone())
+    defer engine.close()
+    let reader = std.io.StdinLineReader.new(std.io.Options.default())
+    loop {
+        std.sys.Stdio.write_out(PROMPT)?
+        let line = reader.next_line()?
+        let Some(input) = line else { break }
+        match dispatch(input) {
+            .Reply { text } => std.sys.Stdio.write_out(text)?,
+            .New => { engine.reset(); std.sys.Stdio.write_out(welcome_text(cfg))? },
+            .Prompt { text } => run_prompt(mut engine, text)?,
+        }
+    }
+    std.sys.Stdio.write_out("bye\n")?
+}

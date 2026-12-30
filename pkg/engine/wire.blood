@@ -1,0 +1,41 @@
+namespace phi
+@derive(std.Json)
+priv struct ToolFunction {
+    name: str,
+    description: str,
+    parameters: std.json.Value,
+}
+
+@derive(std.Json)
+priv struct ToolDef {
+    type: str,
+    function: ToolFunction,
+}
+
+@derive(std.Json)
+priv struct ChatRequest {
+    model: str,
+    messages: Vec<ChatMessage>,
+    tools: Vec<ToolDef>,
+    reasoning_effort: str,
+    stream: bool,
+    stream_options: std.json.Value,
+}
+
+
+priv fn build_request_tools(model: str, messages: Vec<ChatMessage>) -> str fails { std.json.Bad } {
+    let tools: Vec<ToolDef> = []
+    for spec in tool_specs() {
+        tools.push(ToolDef { type: "function", function: ToolFunction { name: spec.name.clone(), description: spec.description.clone(), parameters: std.json.decode(spec.parameters_json.clone())? } })
+    }
+    let req = ChatRequest {
+        model: model.clone(),
+        messages: messages.clone(),
+        tools,
+        reasoning_effort: "low",
+        stream: true,
+        stream_options: std.json.decode("{\"include_usage\":true}")?,
+    }
+    std.json.encode(req)
+}
+

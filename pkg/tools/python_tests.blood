@@ -1,0 +1,54 @@
+namespace phi
+test "close and reset on fresh session are no-ops" {
+    provide { std.sys.SystemProcess } {
+        PythonSession.new().close()
+        PythonSession.new().reset()
+        let fresh = PythonSession.new()
+        assert fresh.child is .None
+        PythonSession.close(move fresh)
+    }
+}
+
+test "run_python_session handles empty code and reset" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live } {
+        let py = PythonSession.new()
+        defer PythonSession.close(move py)
+        let r = py.run("", { _ => () })?
+        assert r.status is .Ok && r.output == ""
+        let r = py.run("__phi_reset__", { _ => () })?
+        assert r.status is .Ok && r.output == "session reset\n"
+        let r = py.run("print(7)", { _ => () })?
+        assert r.status is .Ok && r.output == "7\n"
+        let r = py.run("v = 40", { _ => () })?
+        assert r.status is .Ok
+        let r = py.run("print(v)", { _ => () })?
+        assert r.status is .Ok && r.output == "40\n"
+        let r = py.run("__phi_reset__", { _ => () })?
+        assert r.status is .Ok && r.output == "session reset\n"
+        let r = py.run("print('fresh')", { _ => () })?
+        assert r.status is .Ok && r.output == "fresh\n"
+    }
+}
+
+test "preloaded os, json, subprocess and Path need no import" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live } {
+        let py = PythonSession.new()
+        defer PythonSession.close(move py)
+        let r = py.run("print(Path('a/b').as_posix(), json.dumps({'k': 1}), os.path.basename('/x/y'), subprocess.run(['true']).returncode)", { _ => () })?
+        assert r.status is .Ok && r.output.trim() == "a/b {\"k\": 1} y 0"
+        // Still available after a reset.
+        let r = py.run("__phi_reset__", { _ => () })?
+        assert r.status is .Ok
+        let r = py.run("print(os.name, Path('x').name)", { _ => () })?
+        assert r.status is .Ok && r.output.trim().ends_with(" x")
+    }
+}
+
+test "PythonSession.with_cwd runs in that directory" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live } {
+        let py = PythonSession.with_cwd("/tmp")
+        defer PythonSession.close(move py)
+        let r = py.run("import os; print(os.getcwd())", { _ => () })?
+        assert r.status is .Ok && r.output.trim() == "/tmp"
+    }
+}

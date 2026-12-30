@@ -1,0 +1,136 @@
+namespace phi
+
+@inline
+fn with_py(body: |mut PythonSession| -> bool) -> bool needs { std.sys.Process } {
+    let py = PythonSession.new()
+    defer PythonSession.close(move py)
+    body(mut py)
+}
+test "ipython reports errors and keeps session alive" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemFs, std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert with_py({ mut py =>
+        let bad = ToolCall { id: "1", type: "function", function: ToolFunctionCall { name: "ipython", arguments: "{\"code\": \"x = 1 / 0\"}" } }
+        let (result, _, ok) = run_tool(mut py, bad, "", { _ => () })
+        assert !ok && result.contains("ZeroDivisionError")
+        let good = ToolCall { id: "2", type: "function", function: ToolFunctionCall { name: "ipython", arguments: "{\"code\": \"print(1 + 1)\"}" } }
+        let (result, _, ok) = run_tool(mut py, good, "", { _ => () })
+        assert ok && result == "2\n"
+        true
+        })
+    }
+}
+
+test "ipython persists state and supports return and helpers" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemFs, std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert with_py({ mut py =>
+        let set = ToolCall { id: "1", type: "function", function: ToolFunctionCall { name: "ipython", arguments: "{\"code\": \"v = 40\\nreturn v + 2\"}" } }
+        let (result, _, ok) = run_tool(mut py, set, "", { _ => () })
+        assert ok && result.contains("__PHI_RESULT__:42")
+        let use = ToolCall { id: "2", type: "function", function: ToolFunctionCall { name: "ipython", arguments: "{\"code\": \"print(v)\"}" } }
+        let (result, _, ok) = run_tool(mut py, use, "", { _ => () })
+        assert ok && result == "40\n"
+        true
+        })
+    }
+}
+
+
+test "ipython runs code mentioning a former sentinel" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemFs, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let call = ToolCall { id: "1", type: "function", function: ToolFunctionCall { name: "ipython", arguments: "{\"code\": \"print('PHI_CODE')\"}" } }
+        assert with_py({ mut py =>
+        let (result, _, ok) = run_tool(mut py, call, "", { _ => () })
+        assert ok && result == "PHI_CODE\n"
+        true
+        })
+    }
+}
+
+test "call_display_partial decodes python code" {
+    assert call_display_partial("ipython", "{\"code\": \"print(1") == "print(1"
+}
+
+test "call_display falls back to raw arguments" {
+    let call = ToolCall { id: "c1", type: "function", function: ToolFunctionCall { name: "other", arguments: "{\"x\":1}" } }
+    assert call_display(call) == "{\"x\":1}"
+}
+test "partial_command decodes an unterminated command string" {
+    assert partial_field("{\"command\": \"python3 -c 'print(1)\"", "command") is .Some(c) && c == "python3 -c 'print(1)"
+    assert partial_field("{\"command\": \"cat \\nfile", "command") is .Some(c) && c == "cat \nfile"
+    assert partial_field("{\"command\":", "command") is .None
+    assert partial_field("{\"code\":\"print(1)\\nprint(2)", "code") is .Some(c) && c == "print(1)\nprint(2)"
+    assert partial_field("{\"code\": \"x", "code") is .Some(c) && c == "x"
+    assert partial_field("{}", "command") is .None
+}
+test "partial_command keeps non-ASCII characters whole" {
+    assert partial_field("{\"command\": \"echo café 😀\"", "command") is .Some(c) && c == "echo café 😀"
+    assert partial_field("{\"command\": \"echo \\😀\"", "command") is .Some(c) && c == "echo 😀"
+    assert partial_field("{\"command\": \"echo \\", "command") is .Some(c) && c == "echo \\"
+}
+test "call_display_partial falls back to partial command, then raw JSON" {
+    assert call_display_partial("$", "{\"command\": \"python3 -c '") == "python3 -c '"
+    assert call_display_partial("$", "{\"command\": \"pwd\"}") == "pwd"
+    assert call_display_partial("$", "{\"x\":") == "{\"x\":"
+}
+test "run_tool rejects unknown tool names" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemFs, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let call = ToolCall { id: "c1", type: "function", function: ToolFunctionCall { name: "nope", arguments: "{}" } }
+        assert with_py({ mut py =>
+        let (result, display, ok) = run_tool(mut py, call, "", { _ => () })
+        assert result == "error: unknown tool nope" && display == result && !ok
+        true
+        })
+    }
+}
+test "call_display falls back to raw arguments for unknown tools" {
+    let call = ToolCall { id: "c1", type: "function", function: ToolFunctionCall { name: "nope", arguments: "{\"x\":1}" } }
+    assert call_display(call) == "{\"x\":1}"
+}
+
+test "call_arg fails as Bad on bad JSON and missing field" {
+    let bad = ToolCall { id: "1", type: "function", function: ToolFunctionCall { name: "$", arguments: "{bad" } }
+    assert try { bad.arg("command")?; false } catch { std.json.Bad { .. } => true }
+    let missing = ToolCall { id: "2", type: "function", function: ToolFunctionCall { name: "$", arguments: "{}" } }
+    assert try { missing.arg("command")?; false } catch { std.json.Bad { .. } => true }
+}
+
+test "call_display uses display field, raw fallback on bad args" {
+    let good = ToolCall { id: "1", type: "function", function: ToolFunctionCall { name: "$", arguments: "{\"command\": \"pwd\"}" } }
+    assert call_display(good) == "pwd"
+    let bad = ToolCall { id: "2", type: "function", function: ToolFunctionCall { name: "$", arguments: "{bad" } }
+    assert call_display(bad) == "{bad"
+}
+
+test "run_tool returns bad-arguments result" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemFs, std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert with_py({ mut py =>
+        let bad = ToolCall { id: "1", type: "function", function: ToolFunctionCall { name: "$", arguments: "{}" } }
+        let (r, d, ok) = run_tool(mut py, bad, "", { _ => () })
+        assert !ok && r == "error: bad arguments" && d == r
+        true
+        })
+    }
+}
+
+test "spec_for and display_field_for unknown tools" {
+    assert spec_for("nope") is .None
+    assert display_field_for("nope") == "command"
+    assert display_field_for("ipython") == "code"
+}
+
+test "run_tool returns error result instead of failing on process errors" {
+    // `run_tool` no longer fails: a process failure (bad /bin/bash path is
+    // not triggerable here, so use a failing shell command as a proxy for
+    // a process-level failure) still surfaces as an error result, not a
+    // propagated IoError. The IoError arm itself is exercised via the
+    // signature: callers no longer need `?` on run_tool.
+    provide { std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemFs, std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert with_py({ mut py =>
+        let call = ToolCall { id: "1", type: "function", function: ToolFunctionCall { name: "$", arguments: "{\"command\": \"exit 1\"}" } }
+        let (result, _, ok) = run_tool(mut py, call, "", { _ => () })
+        assert !ok && !result.is_empty()
+        true
+        })
+    }
+}
+

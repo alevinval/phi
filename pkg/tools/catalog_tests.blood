@@ -1,0 +1,49 @@
+namespace phi
+test "tools() lists every tool once, with a distinct kind" {
+    let ts = tools()
+    assert ts.len() == 3
+    assert ts[0].spec.name == "$" && ts[0].kind is .Bash
+    assert ts[1].spec.name == "read" && ts[1].kind is .Read
+    assert ts[2].spec.name == "ipython" && ts[2].kind is .Python
+    assert tool_specs().len() == 3 && tool_specs()[2].display_field == "code"
+}
+
+test "tool_for resolves by name and rejects unknown" {
+    assert tool_for("$") is .Some(t) && t.kind is .Bash
+    assert tool_for("nope") is .None
+}
+
+test "tool_for resolves every tool and is exact" {
+    assert tool_for("") is .None
+    assert tool_for("Bash") is .None && tool_for("$ ") is .None
+    assert tool_for("ipython") is .Some(t) && t.kind is .Python
+}
+
+test "tool_specs mirrors tools() in order, with display fields in parameters" {
+    let specs = tool_specs()
+    assert specs.len() == 3
+    assert specs[0].name == "$" && specs[0].display_field == "command"
+    assert specs[1].name == "read" && specs[1].display_field == "paths"
+    assert specs[2].name == "ipython" && specs[2].display_field == "code"
+    for spec in specs {
+        assert spec.parameters_json.contains("\"${spec.display_field}\"")
+        assert spec.parameters_json.contains("\"required\":")
+    }
+}
+
+test "tool descriptions state statelessness and ipython persistence (long-lived, battery-included helpers)" {
+    let bash = match tool_for("$") { .Some(t) => t, .None => return }
+    assert bash.spec.description.contains("Stateless: each call is a fresh bash -c")
+    assert bash.spec.description.contains("default and preferred tool")
+    let py = match tool_for("ipython") { .Some(t) => t, .None => return }
+    assert py.spec.description.contains("variables/imports survive between calls")
+    assert py.spec.description.contains("Do not re-import or redefine state from earlier calls")
+    assert py.spec.description.contains("run(cmd) -> {code, stdout, stderr}")
+    assert py.spec.description.contains("Already imported \u{2014} do not import them again: `os`, `json`, `subprocess`, and `Path`")
+    assert py.spec.description.contains("complex logic")
+}
+
+test "catalog is the sole source for tool mechanics" {
+    let py = match tool_for("ipython") { .Some(t) => t, .None => return }
+    assert py.spec.description.contains("write(p, text)") && py.spec.description.contains("edit(p, old, new)")
+}

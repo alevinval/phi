@@ -1,0 +1,33 @@
+namespace phi
+
+test "dispatch sends prompts to the model and prompts on empty input" {
+    let action = dispatch("hello world")
+    assert action is .Prompt { text } && text == "hello world"
+    let empty = dispatch("   ")
+    assert empty is .Reply { text } && text.contains("enter a prompt")
+}
+
+test "dispatch starts a new conversation on /new" {
+    assert dispatch("/new") is .New
+    assert dispatch("  /new  ") is .New
+    assert dispatch("/new please") is .Prompt { text } && text == "/new please"
+}
+
+test "former commands are ordinary prompts" {
+    assert dispatch("help") is .Prompt { text } && text == "help"
+    assert dispatch("exit") is .Prompt { text } && text == "exit"
+    assert dispatch("quit") is .Prompt { text } && text == "quit"
+    assert dispatch("! echo hi") is .Prompt { text } && text == "! echo hi"
+    assert dispatch("Exit") is .Prompt { text } && text == "Exit"
+    assert dispatch("HELP") is .Prompt { text } && text == "HELP"
+    assert dispatch("/NEW") is .Prompt { text } && text == "/NEW"
+    assert dispatch("help me") is .Prompt { text } && text == "help me"
+}
+
+test "welcome shows Phi art then intro line" {
+    let text = welcome_text(Config.default())
+    assert text.contains("██████╗   ██╗  ██╗") && text.contains("phi 0.1.0 assisted-by muse-glimmer-1.5-30b on 127.0.0.1:8080")
+    assert text.contains("██████╔╝") && !text.contains("╚██████╔╝") && text.contains("███████║") && text.contains(" ██╔╝")
+    let cfg = Config.default(); cfg.model = "other"; cfg.port = 9000
+    assert welcome_text(cfg).contains("phi 0.1.0 assisted-by other on 127.0.0.1:9000")
+}

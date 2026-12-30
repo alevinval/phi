@@ -1,0 +1,54 @@
+namespace phi
+test "pick_model_info takes the first advertised model id" {
+    assert pick_model_info("{\"data\":[{\"id\":\"muse-glimmer-1.5-30b\",\"object\":\"model\"},{\"id\":\"other\"}]}")? is .Some(info) && info.id is .Some(id) && id == "muse-glimmer-1.5-30b"
+    assert pick_model_info("{\"models\":[{\"id\":\"only\"}]}")? is .Some(info) && info.id is .Some(id) && id == "only"
+    assert pick_model_info("{\"data\":[]}")? is .None
+    assert pick_model_info("{\"data\":[{\"id\":\"m\",\"context_length\":262144}]}")? is .Some(info) && info.id is .Some(i) && i == "m" && info.context_window is .Some(n) && n == 262144
+    assert pick_model_info("{\"data\":[{\"id\":\"m\",\"meta\":{\"n_ctx\":131072}}]}")? is .Some(info) && info.context_window is .Some(n) && n == 131072
+    assert pick_model_info("{\"data\":[{\"id\":\"m\"}]}")? is .Some(info) && info.context_window is .None
+    assert pick_model_info("{\"data\":[{\"id\":\"\"}]}")? is .None
+}
+test "parse_stream_chunk reads reasoning/content deltas" {
+    let d = parse_stream_chunk("{\"choices\":[{\"delta\":{\"reasoning_content\":\"think\",\"content\":\"hi\"}}]}")?
+    assert d.reasoning == "think" && d.content == "hi" && d.fragments.is_empty()
+}
+test "parse_stream_chunk reads tool-call fragments" {
+    let d = parse_stream_chunk("{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"$\",\"arguments\":\"{}\"}}]}}]}")?
+    assert d.fragments.len() == 1 && d.fragments[0].index == 0 && d.fragments[0].id is .Some(id) && id == "c1" && d.fragments[0].name is .Some(n) && n == "$"
+}
+test "parse_stream_chunk falls back to reasoning when reasoning_content is empty" {
+    let d = parse_stream_chunk("{\"choices\":[{\"delta\":{\"reasoning_content\":\"\",\"reasoning\":\"hmm\",\"content\":\"hi\"}}]}")?
+    assert d.reasoning == "hmm" && d.content == "hi"
+}
+test "parse_usage reads streamed usage, tolerates absence" {
+    assert parse_usage("{\"choices\":[],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":3,\"total_tokens\":15}}")? is .Some(u) && u.prompt_tokens == 12 && u.completion_tokens == 3 && u.total_tokens == 15
+    assert parse_usage("{\"choices\":[]}")? is .None
+    assert parse_usage("{\"choices\":[{\"delta\":{}}],\"usage\":null}")? is .None
+}
+
+test "parse_stream_chunk fails on malformed JSON and missing fields, tolerates empty choices" {
+    assert try { parse_stream_chunk("not json")?; false } catch { std.json.Bad { .. } => true }
+    assert try { parse_stream_chunk("{}")?; false } catch { std.json.Bad { .. } => true }
+    assert try { parse_stream_chunk("{\"choices\":[{\"finish_reason\":\"stop\"}]}")?; false } catch { std.json.Bad { .. } => true }
+    let d = parse_stream_chunk("{\"choices\":[]}")?
+    assert d.reasoning == "" && d.content == "" && d.fragments.is_empty()
+    let d = parse_stream_chunk("{\"choices\":[{\"delta\":{}}]}")?
+    assert d.reasoning == "" && d.content == "" && d.fragments.is_empty()
+}
+test "parse_usage defaults missing fields and fails on non-integer tokens" {
+    assert parse_usage("{\"usage\":{}}")? is .Some(u) && u.prompt_tokens == 0 && u.completion_tokens == 0 && u.total_tokens == 0
+    assert parse_usage("{\"usage\":{\"prompt_tokens\":5}}")? is .Some(u) && u.total_tokens == 5
+    assert try { parse_usage("{\"usage\":{\"prompt_tokens\":\"x\"}}")?; false } catch { std.json.Bad { .. } => true }
+}
+test "pick_model_info fails on malformed JSON and ignores zero context" {
+    assert try { pick_model_info("not json")?; false } catch { std.json.Bad { .. } => true }
+    assert pick_model_info("{\"data\":[{\"id\":\"m\",\"context_length\":0}]}")? is .Some(info) && info.context_window is .None
+}
+test "parse_http_response rejects missing separator and non-200" {
+    assert try { parse_http_response("HTTP/1.1 200 OK")?; false } catch { std.NotFound { .. } => true, std.Malformed { .. } => false }
+    assert try { parse_http_response("HTTP/1.1 404 Nope\r\n\r\nx")?; false } catch { std.Malformed { .. } => true, std.NotFound { .. } => false }
+    assert parse_http_response("HTTP/1.1 200 OK\r\n\r\nbody")? == "body"
+    assert parse_http_response("HTTP/1.0 200 OK\r\nContent-Length: 2\r\n\r\n{}")? == "{}"
+    assert try { parse_http_response("HTTP/1.0 500 Err\r\n\r\nx")?; false } catch { std.Malformed { .. } => true, std.NotFound { .. } => false }
+    assert try { parse_http_response("HTTP/1.0 2000 OK\r\n\r\nx")?; false } catch { std.Malformed { .. } => true, std.NotFound { .. } => false }
+}

@@ -1,0 +1,9 @@
+Package {
+    name: "phi.tui"
+    version: "0.1.0"
+    entry: "phi.main"
+    caps: [.Fs, .Stdio, .Env, .Process, .Tty, .Net, .Scheduler, .Clock]
+    test_caps: [.Fs, .Stdio, .Env, .Process, .Tty, .Net, .Scheduler, .Clock]
+    ffi: Ffi {}
+    deps: [Dep { name: "phi.core", source: .Path { path: "../core" }, caps: [] }, Dep { name: "phi.engine", source: .Path { path: "../engine" }, caps: [.Fs, .Process, .Net, .Scheduler, .Clock] }, Dep { name: "phi.repl", source: .Path { path: "../repl" }, caps: [.Fs, .Stdio, .Env, .Process, .Net, .Scheduler, .Clock] }, Dep { name: "tui", source: .Blood, caps: [.Env], allow_ffi: true }, Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true }, Dep { name: "ui.tokens", source: .Blood }]
+}

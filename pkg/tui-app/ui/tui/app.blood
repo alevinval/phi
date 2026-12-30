@@ -1,0 +1,175 @@
+namespace phi
+
+pub fn State.close_thinking(mut s: State) needs { std.sys.Clock } {
+    s.reasoning_open = false
+    if !s.thinking_open { return }
+    s.thinking_open = false
+    match s.thinking_started_ns {
+        .Some(started) => finish_thinking_block(mut s.transcript, std.sys.Clock.now().saturating_sub(started)),
+        .None => (),
+    }
+    s.thinking_started_ns = .None
+}
+
+pub fn State.update(mut s: State, move msg: UiMsg) -> tui.Action needs { std.sys.Clock } {
+    match move msg {
+        .Reply { text } => { s.close_thinking(); if !s.streamed_output { push_final_output(mut s.transcript, text) }; s.streamed_output = false; s.output_open = false; s.busy = false }
+        .Failed { text } => { s.close_thinking(); push_final_output(mut s.transcript, "phi: $text"); s.streamed_output = false; s.output_open = false; s.busy = false }
+        .Event(ev) => s.update_event( ev),
+    }
+    .Redraw
+}
+
+fn State.update_event(mut s: State, ev: ChatEvent) -> tui.Action needs { std.sys.Clock } {
+    match ev {
+        .ReasoningStart { .. } => { if !s.thinking_open { s.transcript.push(.Thinking { lines: [], expanded: s.thinking_expanded, open: true, elapsed_ns: .None }); s.thinking_open = true; s.thinking_started_ns = .Some(std.sys.Clock.now()); s.reasoning_open = false } },
+        .ReasoningDelta { text, .. } => { s.reasoning_open = append_reasoning_delta(mut s.transcript, text, s.reasoning_open, s.thinking_expanded) },
+        .ContentDelta { text, .. } => { s.close_thinking(); s.output_open = append_answer_delta(mut s.transcript, text, s.output_open); s.streamed_output = true },
+        .ReasoningEnd { .. } => { s.reasoning_open = false },
+        .ToolCallDelta { name, args, index, .. } => { if streamed_position(s.streamed_indexes, s.streamed_positions, index) is .Some(pos) { replace_tool_call_at(mut s.transcript, pos, name, args) } else { s.close_thinking(); s.output_open = false; s.streamed_output = false; s.tool_output_open = false; s.streamed_tool_output = false; s.streamed_indexes.push(index); s.streamed_positions.push(s.transcript.len()); push_tool_call(mut s.transcript, name, args, s.tool_calls_expanded) } },
+        .ToolCall { name, args, index, .. } => { s.close_thinking(); s.output_open = false; s.streamed_output = false; s.tool_output_open = false; s.streamed_tool_output = false; if streamed_position(s.streamed_indexes, s.streamed_positions, index) is .Some(pos) { replace_tool_call_at(mut s.transcript, pos, name, args); s.pending_tool_calls.push(pos); let keep_i: Vec<u64> = []; let keep_p: Vec<u64> = []; for i: u64 in 0..s.streamed_indexes.len() { if s.streamed_indexes[i] != index { keep_i.push(s.streamed_indexes[i]); keep_p.push(s.streamed_positions[i]) } }; s.streamed_indexes = keep_i; s.streamed_positions = keep_p } else { push_tool_call(mut s.transcript, name, args, s.tool_calls_expanded); s.pending_tool_calls.push(s.transcript.len() - 1) } },
+        .ToolOutputDelta { text, .. } => { s.tool_output_open = append_tool_output_delta(mut s.transcript, text, s.tool_output_open, s.tool_calls_expanded); s.streamed_tool_output = true },
+        .Usage { usage, .. } => { s.session_prompt_tokens += usage.prompt_tokens; s.session_completion_tokens += usage.completion_tokens; s.last_usage = .Some(usage) },
+        .ToolResult { output, ok, .. } => { s.output_open = false; s.tool_output_open = false;
+            if pop_pending_tool_call(mut s.pending_tool_calls) is .Some(pos) {
+                set_tool_call_ok(mut s.transcript, pos, ok)
+                if !s.streamed_tool_output { push_tool_output_at(mut s.transcript, pos, output) }
+            } else if !s.streamed_tool_output {
+                // No pending call (e.g. output-only block): fall back to last block.
+                if !s.transcript.is_empty() && s.transcript[s.transcript.len() - 1].is_tool_call() { set_tool_call_ok(mut s.transcript, s.transcript.len() - 1, ok) }
+                push_tool_output(mut s.transcript, output, s.tool_calls_expanded)
+            } else if !s.transcript.is_empty() && s.transcript[s.transcript.len() - 1].is_tool_call() {
+                set_tool_call_ok(mut s.transcript, s.transcript.len() - 1, ok)
+            }
+            s.streamed_tool_output = false
+        },
+    }
+    .Redraw
+}
+/// Submit the current input line through `dispatch`. Pure except for the
+/// (non-blocking) `try_send` to the worker.
+pub fn State.submit(mut s: State, jobs: std.sync.Sink<Job>) {
+    let text = s.input.text()
+    s.input.set_text("")
+    match dispatch(text) {
+        .New => {
+            if s.busy { push_final_output(mut s.transcript, "phi: busy, try again\n") } else {
+                match std.sync.Sink.try_send(jobs, .New) {
+                    .Ok(()) => s.reset_conversation(),
+                    .Err(_) => push_final_output(mut s.transcript, "phi: worker unavailable\n"),
+                }
+            }
+        }
+        .Reply { text } => push_final_output(mut s.transcript, text),
+        .Prompt { text } => {
+            if s.busy { push_final_output(mut s.transcript, "phi: busy, try again\n") } else {
+                s.busy = true
+                push_user_prompt(mut s.transcript, text)
+                match std.sync.Sink.try_send(jobs, .Prompt { text }) {
+                    .Ok(()) => (),
+                    .Err(_) => { s.busy = false; push_final_output(mut s.transcript, "phi: worker unavailable\n") }
+                }
+            }
+        }
+    }
+}
+
+pub fn State.on_event(mut s: State, ev: terminal.Event, _rx: [u8], jobs: std.sync.Sink<Job>) -> tui.Action {
+    match ev {
+        .Mouse { kind, row, .. } => {
+            // Wheel only scrolls over the transcript (rows above the input/hint).
+            if row >= s.view_h.to_u32() { return .None }
+            match kind {
+                terminal.MOUSE_SCROLL_UP => if s.scroll_by( -3) { .Redraw } else { .None },
+                terminal.MOUSE_SCROLL_DOWN => if s.scroll_by( 3) { .Redraw } else { .None },
+                _ => .None,
+            }
+        }
+        .Key { code, mods, kind, .. } => {
+            if kind == terminal.KEY_RELEASE { return .None }
+            if code == 'c' && mods == terminal.MOD_CTRL { return .Quit }
+            if (mods & terminal.MOD_ALT) != 0 && (mods & terminal.MOD_CTRL) == 0 {
+                if code == 't' { return if s.toggle_thinking() { .Redraw } else { .None } }
+                if code == 'o' { return if s.toggle_tool_calls() { .Redraw } else { .None } }
+            }
+            // Scroll keys take precedence over the input widget, which ignores them.
+            if code == terminal.KEY_PAGE_UP { return if s.scroll_page() { .Redraw } else { .None } }
+            if code == terminal.KEY_PAGE_DOWN { return if s.follow_tail() { .Redraw } else { .None } }
+            if (mods & terminal.MOD_SHIFT) != 0 && (mods & (terminal.MOD_CTRL | terminal.MOD_ALT)) == 0 {
+                if code == terminal.KEY_UP { return if s.scroll_by( -1) { .Redraw } else { .None } }
+                if code == terminal.KEY_DOWN { return if s.scroll_by( 1) { .Redraw } else { .None } }
+            }
+            match s.input.handle_key(tui.KeyEvent { code, mods, kind }) {
+                .Submit => { s.submit( jobs); .Redraw },
+                .Cancel => { s.input.clear(); .Redraw },
+                _ => .Redraw,
+            }
+        }
+        _ => .None,
+    }
+}
+
+/// One job, run off the UI thread; chat/bash block, so the UI loop never calls them.
+/// Prompt progress is forwarded to `out_sink` (and woken) as it happens; the
+/// return value is the final `Reply`/`Failed`.
+fn run_job(mut engine: Engine, job: Job, out_sink: std.sync.Sink<UiMsg>, waker: terminal.Waker) -> UiMsg needs { std.sys.Net, std.sys.Process, std.sys.Clock, std.tasks.Tasks, terminal.TermWakeSys, std.sys.Fs } {
+    match job {
+        // Intercepted by the worker loop; never reaches here.
+        .New => UiMsg.Reply { text: "" },
+        .Prompt { text } => try {
+            UiMsg.Reply { text: engine.submit(text, { ev => {
+                let _ = std.sync.Sink.try_send(out_sink, UiMsg.Event(ev.clone()))
+                let _ = waker.wake()
+            } })? }
+        } catch {
+            phi.LlmError.Unreachable => UiMsg.Failed { text: LlmError.text(.Unreachable) },
+            phi.LlmError.BadResponse => UiMsg.Failed { text: LlmError.text(.BadResponse) },
+        },
+    }
+}
+
+pub fn run_tui(cfg: Config) -> i32 needs { std.sys.Env, std.sys.Net, std.sys.Process, std.sys.Clock, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.tasks.Tasks, std.sys.Fs } {
+    let config = tui.RunConfig { title: "phi" }
+    let rt = tui.Runtime.new<UiMsg>(80, 24, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
+    let wch = terminal.WakeChannel.open()
+    defer terminal.WakeChannel.close(move wch)
+    let rx_ch: std.sync.Channel<UiMsg> = std.sync.Channel.unbounded<UiMsg>()
+    let jobs: std.sync.Channel<Job> = std.sync.Channel.new<Job>(4)
+    // One long-lived producer handle, borrowed by the key handler; a fresh
+    // jobs.sink() per keypress would drop the last Sink and close the channel.
+    let job_sink: std.sync.Sink<Job> = jobs.sink()
+    let out_sink: std.sync.Sink<UiMsg> = rx_ch.sink()
+    let state = State.new()
+    state.cfg = cfg.clone()
+    State.push_welcome(mut state)
+    let waker = wch.waker()
+    scope {
+        let w = fork {
+            // One worker owns the conversation: jobs are sequential, so no
+            // locking is needed to carry history across prompts.
+            let engine = Engine.new(cfg.clone())
+            defer engine.close()
+            loop {
+                let job = try { jobs.recv()? } catch { std.sync.ChannelClosed {} => break }
+                if job is .New { engine.reset(); continue }
+                let _ = std.sync.Sink.send(out_sink, run_job(mut engine, job, out_sink, waker))
+                let _ = waker.wake()
+            }
+        }
+        let status = tui.run(
+            mut rt, mut state, config, wch, rx_ch,
+            { mut s, mut v => s.draw( mut v) },
+            { mut s, move msg => s.update( move msg) },
+            { mut s, ev, rx => s.on_event( ev, rx, job_sink) },
+        )
+        std.sync.Sink.release(move job_sink)
+        jobs.close()
+        rx_ch.close()
+        let _ = std.tasks.Task.join(move w)
+        std.sync.Sink.release(move out_sink)
+        let _ = std.sync.Channel.into_vec(move jobs)
+        let _ = std.sync.Channel.into_vec(move rx_ch)
+        status
+    }
+}
+

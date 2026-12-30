@@ -1,0 +1,18 @@
+namespace phi
+pub enum Action {
+    Reply { text: str },
+    Prompt { text: str },
+    New,
+}
+
+/// Pure dispatch: no I/O, so the front ends stay thin and testable.
+pub fn dispatch(line: str) -> Action {
+    let cmd = std.text.trim(line)
+    if cmd == "/new" {
+        .New
+    } else if cmd.is_empty() {
+        .Reply { text: "phi: enter a prompt.\n" }
+    } else {
+        .Prompt { text: cmd }
+    }
+}

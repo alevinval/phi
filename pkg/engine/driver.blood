@@ -1,0 +1,52 @@
+namespace phi
+
+/// `chat_events` reporting each round's reasoning and tool call/result to `emit`
+/// as it happens; returns the final assistant content. The pure decision logic
+/// lives in `agent.blood` (`step`/`record_results`); this function is the
+/// adapter: parse -> decide -> execute tools -> record. `emit` is only called
+/// inline, never stored, so it may capture the caller's sinks/waker.
+priv enum RunOutcome {
+    Done { text: str },
+    Exhausted { text: str },
+}
+
+priv fn chat_events(cfg: Config, mut session: Session, mut py: PythonSession, prompt: str, emit: |ChatEvent| -> ()) -> RunOutcome needs { std.sys.Net, std.sys.Process, std.sys.Clock, std.tasks.Tasks, std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    // Appended before the first request; on transport failure it stays in
+    // history (a dangling user turn is harmless to the next prompt).
+    session.append_prompt(prompt)
+    loop {
+        if run_round(cfg, mut session, mut py, emit)? is .Some(outcome) { return outcome }
+    }
+}
+
+/// One round: request -> `step` -> record/record_results. Returns
+/// `.Some(outcome)` when the run is finished, `.None` to request again.
+priv fn run_round(cfg: Config, mut session: Session, mut py: PythonSession, emit: |ChatEvent| -> ()) -> Option<RunOutcome> needs { std.sys.Net, std.sys.Process, std.sys.Clock, std.tasks.Tasks, std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let reply = request_streaming(cfg, session.messages, emit)?
+    match session.step(reply) {
+        .Done { text } => { session.record_final(text); return .Some(.Done { text }) },
+        .Exhausted => return .Some(.Exhausted { text: session.exhausted_text() }),
+        .RunCalls => {
+            let results: Vec<str> = []
+            for idx: u64 in 0..reply.calls.len() {
+                let call = reply.calls[idx]
+                emit(.ToolCall { name: call.function.name.clone(), args: call_display(call), index: idx })
+                let (result, display, ok) = run_tool(mut py, call, "", { chunk => emit(.ToolOutputDelta { text: chunk.clone() }) })
+                emit(.ToolResult { name: call.function.name.clone(), output: display, ok })
+                results.push(result)
+            }
+            session.record_results( reply.content, reply.calls, results)
+        },
+    }
+    .None
+}
+
+/// `chat_events` mapped to `LlmError` (transport I/O -> Unreachable; parse/protocol -> BadResponse).
+/// Tool/process failures never reach here: `run_tool` converts them to error
+/// results, so `IoError` here is only from `request_streaming`.
+priv fn chat_events_checked(cfg: Config, mut session: Session, mut py: PythonSession, prompt: str, emit: |ChatEvent| -> ()) -> RunOutcome needs { std.sys.Net, std.sys.Process, std.sys.Clock, std.tasks.Tasks, std.sys.Fs } fails { LlmError } {
+    try { chat_events(cfg, mut session, mut py, prompt, emit)? } catch {
+        std.sys.IoError { .. } => fail .Unreachable,
+        std.Malformed { .. } | std.json.Bad { .. } => fail .BadResponse,
+    }
+}

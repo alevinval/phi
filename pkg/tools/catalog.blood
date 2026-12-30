@@ -1,0 +1,40 @@
+namespace phi
+
+/// What a tool advertises to the model. Kept separate from execution so
+/// `build_request` and call display work from the spec alone.
+pub struct ToolSpec { name: str, description: str, parameters_json: str, display_field: str }
+
+/// Execution identity of a tool. A tool is not just its spec: `run_tool`
+/// dispatches on this, so a new tool must add a variant here and an arm
+/// there. The variant, not the name string, is the dispatch key.
+@derive(Copy)
+pub enum ToolKind {
+    Bash,
+    Python,
+    Read,
+}
+
+/// The core tool interface: the only thing the registry, wire encoding and
+/// call display know about a tool. Listing/display need only a `Tool` in
+/// `tools()`; execution additionally needs a `ToolKind` variant and a
+/// `run_tool` arm (see `registry.blood`).
+pub struct Tool { spec: ToolSpec, kind: ToolKind }
+
+
+/// All tools the harness offers, in advertisement order.
+pub fn tools() -> Vec<Tool> {
+    [Tool { spec: ToolSpec { name: "$", description: "Stateless: each call is a fresh bash -c. The default and preferred tool for moving around the operating system: shell commands, file listing/search, `jj`, and exit-code checks. Run one atomic command per call and return its full output. On failure a trailing exit-status line is appended; success has none. Use `ipython` instead when complex logic is more efficiently orchestrated in code than chained bash calls.", parameters_json: "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\",\"description\":\"The command to run\"}},\"required\":[\"command\"]}", display_field: "command" }, kind: .Bash },
+     Tool { spec: ToolSpec { name: "read", description: "Read file contents. Pass one or more paths in `paths`; all files are read in parallel in a single call and returned in request order, one `== <path> ==` section per file. Use this instead of `cat`/`ipython read()` for reading files; a missing or unreadable file is reported inline and does not fail the other paths.", parameters_json: "{\"type\":\"object\",\"properties\":{\"paths\":{\"type\":\"array\",\"items\":{\"type\":\"string\",\"description\":\"Path to read, relative to the working directory or absolute\"}}},\"required\":[\"paths\"]}", display_field: "paths" }, kind: .Read },
+     Tool { spec: ToolSpec { name: "ipython", description: "Interactive, long-lived persistent Python 3 session (`python3`): variables/imports survive between calls. Do not re-import or redefine state from earlier calls; it persists. Use it when orchestration needs complex logic and code is more efficient than chaining bash calls, avoiding round-trips. Already imported — do not import them again: `os`, `json`, `subprocess`, and `Path` (from `pathlib`). Use them directly. Helpers preloaded: read(p), glob(pat), grep(pat, paths=None), run(cmd) -> {code, stdout, stderr}, diff(path, new_text), write(p, text), edit(p, old, new). Prefer the preloaded helpers over subprocess/shell. Edit files directly with write/edit (edit replaces one unique occurrence and returns the diff; write overwrites/creates and returns the diff); use diff(p, new_text) to preview a change without writing. Top-level `return` gives a JSON result line. Exact code `__phi_reset__` restarts (discarding all state); do not call it unless state is polluted or stale.", parameters_json: "{\"type\":\"object\",\"properties\":{\"code\":{\"type\":\"string\",\"description\":\"Python 3 source to execute\"}},\"required\":[\"code\"]}", display_field: "code" }, kind: .Python }]
+}
+
+pub fn tool_for(name: str) -> Option<Tool> {
+    for tool in tools() { if tool.spec.name == name { return .Some(tool.clone()) } }
+    .None
+}
+
+pub fn tool_specs() -> Vec<ToolSpec> {
+    let specs: Vec<ToolSpec> = []
+    for tool in tools() { specs.push(tool.spec.clone()) }
+    specs
+}

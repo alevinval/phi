@@ -1,0 +1,12 @@
+namespace phi
+
+pub const PHI_ART: str = "██████╗   ██╗  ██╗  ██╗
+██╔═══██╗ ██║  ██║  ██╔╝
+██║   ██║ ███████║  ██║
+██████╔╝  ██╔══██║  ██║
+██╔═══╝   ██║  ██║  ██║
+╚═╝       ╚═╝  ╚═╝  ╚═╝  "
+
+pub fn welcome_text(cfg: Config) -> str {
+    "$PHI_ART\nphi $VERSION assisted-by ${cfg.model} on 127.0.0.1:${cfg.port}\n"
+}

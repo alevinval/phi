@@ -1,0 +1,108 @@
+namespace phi
+pub fn spec_for(name: str) -> Option<ToolSpec> { tool_for(name).map({ move t => t.spec.clone() }) }
+
+/// Display form of a call's arguments: the spec's display field for known
+/// tools, raw JSON otherwise or on bad arguments.
+pub fn call_display(call: ToolCall) -> str {
+    if spec_for(call.function.name) is .Some(spec) {
+        if spec.name == "read" {
+            return try { std.text.join(call.args("paths")?, "\n     ") } catch { std.json.Bad { .. } => call.function.arguments.clone() }
+        }
+        try { call.arg(spec.display_field)? } catch { std.json.Bad { .. } => call.function.arguments.clone() }
+    } else {
+        call.function.arguments.clone()
+    }
+}
+
+
+/// Byte length of the UTF-8 sequence starting at `b` (1 for ASCII, up to 4).
+/// Slicing by single bytes traps on non-ASCII input, so the scan must
+/// advance whole characters.
+priv fn utf8_width(b: u8) -> u64 {
+    if b < 128u8 { 1 } else if b < 224u8 { 2 } else if b < 240u8 { 3 } else { 4 }
+}
+
+/// Best-effort decode of an incomplete `"command": "..."` JSON string:
+/// decodes escapes seen so far and stops at the end of the (unterminated)
+/// string. Returns .None when no command value has started yet.
+pub fn display_field_for(name: str) -> str { match spec_for(name) { .Some(spec) => spec.display_field.clone(), .None => "command" } }
+
+pub fn partial_field(arguments: str, field: str) -> Option<str> {
+    // Whitespace around `:` is not guaranteed (e.g. `{"code":"..."}`), so
+    // find the quoted key, then skip any spacing before the value.
+    let start = try { arguments.find("\"${field}\"")? } catch { std.NotFound { .. } => return .None }
+    let i = start + field.len() + 2
+    while i < arguments.len() && (arguments.byte(i) == 32u8 || arguments.byte(i) == 9u8) { i += 1 }
+    if i >= arguments.len() || arguments.byte(i) != 58u8 { return .None } // ':'
+    i += 1
+    while i < arguments.len() && (arguments.byte(i) == 32u8 || arguments.byte(i) == 9u8) { i += 1 }
+    if i >= arguments.len() || arguments.byte(i) != 34u8 { return .None }
+    i += 1
+    let out = ""
+    while i < arguments.len() {
+        let b = arguments.byte(i)
+        if b == 34u8 { break }
+        if b == 92u8 && i + 1 < arguments.len() {
+            match arguments.byte(i + 1) {
+                110u8 => { out.push("\n"); i += 2 },
+                116u8 => { out.push("\t"); i += 2 },
+                114u8 => { out.push("\r"); i += 2 },
+                34u8 => { out.push("\""); i += 2 },
+                92u8 => { out.push("\\"); i += 2 },
+                47u8 => { out.push("/"); i += 2 },
+                _ => {
+                    let end = i + 1 + utf8_width(arguments.byte(i + 1))
+                    let end = if end > arguments.len() { arguments.len() } else { end }
+                    out.push(arguments[i + 1..end])
+                    i = end
+                },
+            }
+        } else {
+            let end = i + utf8_width(b)
+            let end = if end > arguments.len() { arguments.len() } else { end }
+            out.push(arguments[i..end])
+            i = end
+        }
+    }
+    .Some(out)
+}
+
+/// Display form of a not-yet-complete call: decoded command when the JSON
+/// parses, else the partial command extracted from it, else raw JSON so
+/// far. Never fails, so it can be emitted mid-stream.
+pub fn call_display_partial(name: str, arguments: str) -> str {
+    let call = ToolCall { id: "", type: "function", function: ToolFunctionCall { name: name.clone(), arguments: arguments.clone() } }
+    let decoded = call_display(call)
+    if decoded != arguments.clone() { return decoded }
+    partial_field(arguments, display_field_for(name)) ?? arguments.clone()
+}
+
+/// Execute a model tool call. Returns (model-facing result, front-end display, ok).
+/// Unknown tools, bad arguments, and process failures are results, not failures:
+/// a tool's `IoError` must never surface as a transport failure upstream.
+/// Dispatch is on `ToolKind`: add a tool by adding a `Tool` to `tools()` and
+/// an arm here. `py` is the shared `ipython` session, only used by `.Python`.
+pub fn run_tool(mut py: PythonSession, call: ToolCall, cwd: str, emit: |str| -> ()) -> (str, str, bool) needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    let Some(tool) = tool_for(call.function.name) else {
+        let msg = "error: unknown tool ${call.function.name}"
+        return (msg.clone(), msg, false)
+    }
+    match tool.kind {
+        .Bash => try {
+            let r = run_bash_streaming(call.arg(tool.spec.display_field)?, cwd, { chunk => emit(chunk.clone()) })?
+            (r.text(), r.output.clone(), ExecStatus.is_ok(r.status))
+        } catch { std.json.Bad { .. } => ("error: bad arguments", "error: bad arguments", false), std.sys.IoError { .. } => ("error: tool failed", "error: tool failed", false) },
+            .Python => try {
+            let code = call.arg(tool.spec.display_field)?
+            let r = py.run(code, { chunk => emit(chunk.clone()) })?
+            (r.text(), r.output.clone(), ExecStatus.is_ok(r.status))
+        } catch { std.json.Bad { .. } => ("error: bad arguments", "error: bad arguments", false), std.sys.IoError { .. } => ("error: tool failed", "error: tool failed", false) },
+        .Read => try {
+            let paths = call.args("paths")?
+            if paths.is_empty() { ("error: bad arguments", "error: bad arguments", false) } else {
+                let (text, ok) = render_read(read_paths(paths, cwd))
+                (text.clone(), text, ok)
+            }
+        } catch { std.json.Bad { .. } => ("error: bad arguments", "error: bad arguments", false) },
+    }
+}

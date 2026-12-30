@@ -1,0 +1,96 @@
+namespace phi
+@derive(std.Json)
+pub struct ToolFunctionCall {
+    name: str,
+    arguments: str,
+}
+
+@derive(std.Json)
+pub struct ToolCall {
+    id: str,
+    type: str,
+    function: ToolFunctionCall,
+}
+
+@derive(std.Json)
+pub struct ChatMessage {
+    role: str,
+    @std.Json(omit_empty: true) content: Option<str> = .None,
+    @std.Json(omit_empty: true) tool_calls: Option<Vec<ToolCall>> = .None,
+    @std.Json(omit_empty: true) tool_call_id: Option<str> = .None,
+    @std.Json(omit_empty: true) name: Option<str> = .None,
+}
+
+pub fn ToolCall.arg(call: ToolCall, field: str) -> str fails { std.json.Bad } {
+    std.json.Cursor.new(std.bytes.of_str(call.function.arguments)).field(field)?.as_str()?
+}
+
+/// String-array argument (e.g. `read`'s `paths`), in JSON order.
+pub fn ToolCall.args(call: ToolCall, field: str) -> Vec<str> fails { std.json.Bad } {
+    let cursor = std.json.Cursor.new(std.bytes.of_str(call.function.arguments)).field(field)?
+    let out: Vec<str> = []
+    loop {
+        match cursor.next_elem()? {
+            .Some(elem) => out.push(elem.as_str()?),
+            .None => return out,
+        }
+    }
+}
+
+pub fn ChatMessage.user(text: str) -> ChatMessage {
+    ChatMessage { role: "user", content: .Some(text.clone()) }
+}
+
+pub fn ChatMessage.assistant(content: str, calls: Vec<ToolCall>) -> ChatMessage {
+    ChatMessage { role: "assistant", content: .Some(content.clone()), tool_calls: .Some(calls.clone()) }
+}
+
+pub fn ChatMessage.tool_result(call: ToolCall, result: str) -> ChatMessage {
+    ChatMessage { role: "tool", content: .Some(result.clone()), tool_call_id: .Some(call.id.clone()), name: .Some(call.function.name.clone()) }
+}
+
+/// One assistant reply: plain text and/or tool calls.
+pub struct Reply {
+    content: str,
+    reasoning: str,
+    calls: Vec<ToolCall>,
+}
+
+/// Token counts from one request's `usage` object (streamed in a final
+/// chunk when `stream_options.include_usage` is set). `prompt_tokens` is
+/// the input size of that request, i.e. the current context-window
+/// occupancy at that point; completion includes reasoning tokens on
+/// servers that fold them in.
+@derive(Copy)
+pub struct Usage {
+    prompt_tokens: u64,
+    completion_tokens: u64,
+    total_tokens: u64,
+}
+
+/// Live progress from a `chat_events` run, in emission order.
+pub enum ChatEvent {
+    /// First reasoning delta of a round; front ends open a new block here.
+    ReasoningStart,
+    /// One streamed reasoning fragment, as generated (may split mid-line).
+    ReasoningDelta { text: str },
+    /// Reasoning block finished for this round.
+    ReasoningEnd,
+    /// One actual-output fragment, emitted as generated (see
+    /// `request_streaming`); front ends render it and suppress the
+    /// duplicate final `Reply`.
+    ContentDelta { text: str },
+    ToolCall { name: str, args: str, index: u64 },
+    /// Incremental snapshot of a tool call being built: `args` is the
+    /// display form of the arguments accumulated *so far* (the command
+    /// decoded from the partial JSON, or the raw partial JSON if it is
+    /// not yet decodable). Emitted per streamed fragment; the final
+    /// `ToolCall` carries the complete call.
+    ToolCallDelta { name: str, args: str, index: u64 },
+    /// Streamed stdout/stderr chunk from a running tool (may split mid-line).
+    ToolOutputDelta { text: str },
+    ToolResult { name: str, output: str, ok: bool },
+    /// Server-reported token usage for the request that just finished
+    /// (final streamed chunk, when the server sends one).
+    Usage { usage: Usage },
+}

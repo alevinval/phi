@@ -1,0 +1,34 @@
+namespace phi
+
+/// One requested path's outcome, kept in request order by `read_paths`.
+pub struct ReadOutcome { path: str, content: Option<str> }
+
+/// Read one path, resolving it against `cwd` when relative. Never fails:
+/// a missing, unreadable, or non-UTF-8 file is `.None` content, so one
+/// bad path cannot lose the rest of a parallel batch.
+pub fn read_one(path: str, cwd: str) -> ReadOutcome needs { std.sys.Fs } {
+    let resolved = if !cwd.is_empty() && !std.path.is_abs(path) { std.path.join(cwd, path) } else { path.clone() }
+    let content: Option<str> = try { .Some(std.sys.Fs.read_text(resolved)?) } catch { std.sys.IoError { .. } | std.Malformed { .. } => .None }
+    ReadOutcome { path: path.clone(), content }
+}
+
+/// Read every path concurrently (`par_map` preserves input order in its
+/// result), so a multi-file call is one round trip instead of N.
+pub fn read_paths(paths: Vec<str>, cwd: str) -> Vec<ReadOutcome> needs { std.sys.Fs, std.tasks.Tasks } {
+    std.tasks.par_map(paths.view_of(), { path => read_one(path, cwd) })
+}
+
+/// Model-facing rendering: one `== <path> ==` section per file, in request
+/// order; a failed file is an inline error line, not a dropped section.
+pub fn render_read(outcomes: Vec<ReadOutcome>) -> (str, bool) {
+    let out = ""
+    let ok = true
+    for o in outcomes {
+        out.push("== ${o.path} ==\n")
+        match o.content {
+            .Some(text) => { out.push(text); if !text.is_empty() && !text.ends_with("\n") { out.push("\n") } },
+            .None => { ok = false; out.push("error: cannot read ${o.path}\n") },
+        }
+    }
+    (out, ok)
+}

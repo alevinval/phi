@@ -1,0 +1,8 @@
+namespace phi
+
+test "reasoning_text streams reasoning and tool output, drops content" {
+    assert reasoning_text(.ReasoningDelta { text: "t" }) is .Some(v) && v == "t"
+    assert reasoning_text(.ContentDelta { text: "t" }) is .None
+    assert reasoning_text(.ToolOutputDelta { text: "o" }) is .Some(v) && v == "o"
+    assert reasoning_text(.ReasoningStart) is .Some(v) && v == ""
+}

@@ -1,0 +1,7 @@
+Package {
+    name: "phi.tools"
+    version: "0.1.0"
+    caps: [.Process, .Clock, .Fs, .Scheduler]
+    test_caps: [.Process, .Clock, .Fs, .Scheduler, .Env]
+    deps: [Dep { name: "phi.core", source: .Path { path: "../core" }, caps: [] }]
+}

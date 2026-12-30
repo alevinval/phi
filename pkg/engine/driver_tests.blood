@@ -1,0 +1,12 @@
+namespace phi
+
+test "chat_events_checked maps transport failure to Unreachable" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemFs, std.sys.Net.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let cfg = Config.default()
+        cfg.port = 1
+        let py = PythonSession.new()
+        defer PythonSession.close(move py)
+        let unreachable = try { chat_events_checked(cfg, mut Session.new(cfg, .None, .None), mut py, "hi", { _ => () })?; false } catch { LlmError.Unreachable => true, LlmError.BadResponse => false }
+        assert unreachable
+    }
+}

@@ -1,0 +1,67 @@
+namespace phi
+
+/// Pure agent loop state machine (inner layer). No I/O: `pkg/engine/http.blood` owns the
+/// HTTP transport and `tools/bash.blood` owns process execution; this file only
+/// decides, from a parsed `Reply`, whether to request again, run tools, or
+/// finish. Testable without a server or shell.
+pub struct Session {
+    pub messages: Vec<ChatMessage>,
+    pub rounds: u64,
+    pub max_rounds: u64,
+}
+
+/// Seed the system prompt so it is not repeated (and its model attribution
+/// cannot drift) on later prompts; the budget is snapshotted from `cfg`.
+pub fn Session.new(cfg: Config, agents: Option<str>, gitignore: Option<str>) -> Session {
+    Session {
+        messages: [ChatMessage { role: "system", content: .Some(system_prompt(agents, gitignore)) }],
+        rounds: 0,
+        max_rounds: cfg.max_rounds,
+    }
+}
+
+/// Append a prompt to a carried-over conversation; the round budget is
+/// per prompt, the message history is not.
+pub fn Session.append_prompt(mut s: Session, text: str) {
+    s.rounds = 0
+    s.messages.push(ChatMessage.user(text))
+}
+
+/// Append a finished (tool-free) assistant reply so later prompts see it.
+pub fn Session.record_final(mut s: Session, text: str) {
+    s.messages.push(ChatMessage { role: "assistant", content: .Some(text.clone()) })
+}
+pub enum AgentStep {
+    /// Calls must be executed before the next request, since their results
+    /// become part of the history the model reasons from.
+    RunCalls,
+    /// Run is finished with this text.
+    Done { text: str },
+    /// Round budget spent.
+    Exhausted,
+}
+
+/// Decide the next step from one parsed reply. A text-only reply is the
+/// final answer; only tool calls continue the run.
+pub fn Session.step(mut s: Session, reply: Reply) -> AgentStep {
+    s.rounds += 1
+    if s.rounds > s.max_rounds { return .Exhausted }
+    if reply.calls.is_empty() { return .Done { text: reply.content.clone() } }
+    .RunCalls
+}
+
+/// Results pair with `calls` by position: the server correlates a tool
+/// message with its call by `tool_call_id`, so reordering would misattribute
+/// results. The assistant turn is recorded first so results follow it.
+pub fn Session.record_results(mut s: Session, content: str, calls: Vec<ToolCall>, results: Vec<str>) {
+    s.messages.push(ChatMessage.assistant(content, calls))
+    // Defensive: a caller that supplies fewer results than calls must not
+    // trap on indexing; unpaired calls simply get no result message.
+    for i: u64 in 0..std.num.min(calls.len(), results.len()) {
+        s.messages.push(ChatMessage.tool_result(calls[i].clone(), results[i].clone()))
+    }
+}
+
+/// A run that never produced a text-only reply still needs a user-visible
+/// terminal message; report the budget that was actually spent.
+pub fn Session.exhausted_text(s: Session) -> str { "phi: stopped after ${s.rounds} rounds without a final answer." }

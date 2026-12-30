@@ -1,0 +1,55 @@
+namespace phi
+
+test "run_bash success is raw output with Ok status" {
+    provide { std.sys.SystemProcess } {
+        let r = run_bash("echo hello")?
+        assert r.output == "hello\n" && r.status is .Ok && r.status.is_ok()
+        assert r.text() == "hello\n"
+    }
+}
+
+test "run_bash reports non-zero exit without failing" {
+    provide { std.sys.SystemProcess } {
+        let r = run_bash("echo oops >&2; exit 3")?
+        assert r.output == "oops\n" && r.status is .Code { code } && code == 3 && !r.status.is_ok()
+        assert r.text() == "oops\nexit 3\n"
+    }
+}
+
+test "run_bash_streaming emits chunks and returns full result" {
+    provide { std.sys.SystemProcess } {
+        let got: Vec<str> = []
+        let r = run_bash_streaming("printf 'he'; printf 'llo\\n' >&2; exit 3", "", { chunk => got.push(chunk.clone()) })?
+        assert r.status is .Code { code } && code == 3 && r.output == "hello\n"
+        assert got.len() == 2 && got[0] == "he" && got[1] == "llo\n"
+    }
+}
+
+test "run_bash_streaming drains stderr flood without deadlocking" {
+    provide { std.sys.SystemProcess } {
+        let r = run_bash_streaming("seq 1 2000 >&2; echo done", "", { _ => () })?
+        assert r.status is .Ok && r.output.contains("done") && r.output.contains("2000")
+    }
+}
+
+test "run_bash empty command succeeds with empty output" {
+    provide { std.sys.SystemProcess } {
+        let r = run_bash("")?
+        assert r.output == "" && r.status is .Ok
+    }
+}
+
+test "exec_result_text adds status line only on failure" {
+    assert ExecResult { output: "x", status: .Code { code: 2u8 } }.text() == "x\nexit 2\n"
+    assert ExecResult { output: "", status: .Code { code: 1u8 } }.text() == "exit 1\n"
+    assert ExecResult { output: "x\n", status: .Unknown }.text() == "x\nunknown exit status\n"
+    assert ExecResult { output: "", status: .Signal { number: 9u8 } }.text() == "killed by signal 9\n"
+    assert ExecResult { output: "x", status: .Ok }.text() == "x"
+}
+
+test "run_bash_streaming uses cwd when non-empty" {
+    provide { std.sys.SystemProcess } {
+        let r = run_bash_streaming("pwd", "/tmp", { _ => () })?
+        assert r.status is .Ok && r.output.trim() == "/tmp"
+    }
+}

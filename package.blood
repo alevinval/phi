@@ -1,0 +1,4 @@
+Package {
+    name: "phi"
+    entry: "phi.main"
+}

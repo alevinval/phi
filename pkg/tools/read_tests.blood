@@ -1,0 +1,62 @@
+namespace phi
+
+test "read_paths reads multiple files in request order and tolerates a missing one" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let d = std.r#test.TempDir.with_prefix("read")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let root = std.r#test.TempDir.path(d)
+        std.sys.write_text(std.path.join(root, "a.txt"), "alpha\n")?
+        std.sys.write_text(std.path.join(root, "b.txt"), "beta")?
+        let outcomes = read_paths([std.path.join(root, "b.txt"), std.path.join(root, "missing.txt"), std.path.join(root, "a.txt")], "")
+        assert outcomes.len() == 3
+        assert outcomes[0].content == .Some("beta")
+        assert outcomes[1].content is .None
+        assert outcomes[2].content == .Some("alpha\n")
+        let (text, ok) = render_read(outcomes)
+        assert !ok
+        assert text == "== ${outcomes[0].path} ==\nbeta\n== ${outcomes[1].path} ==\nerror: cannot read ${outcomes[1].path}\n== ${outcomes[2].path} ==\nalpha\n"
+    }
+}
+
+test "read_paths resolves relative paths against cwd" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let d = std.r#test.TempDir.with_prefix("read-cwd")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let root = std.r#test.TempDir.path(d)
+        std.sys.write_text(std.path.join(root, "x.txt"), "x\n")?
+        let outcomes = read_paths(["x.txt"], root)
+        assert outcomes[0].content == .Some("x\n")
+    }
+}
+
+test "run_tool read returns sections for a batch and rejects bad args" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let d = std.r#test.TempDir.with_prefix("read-tool")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let root = std.r#test.TempDir.path(d)
+        std.sys.write_text(std.path.join(root, "a.txt"), "A\n")?
+        let py = PythonSession.new()
+        defer PythonSession.close(move py)
+        let call = ToolCall { id: "1", type: "function", function: ToolFunctionCall { name: "read", arguments: "{\"paths\": [\"${root}/a.txt\", \"${root}/nope.txt\"]}" } }
+        let (result, display, ok) = run_tool(mut py, call, "", { _ => () })
+        assert !ok && result.contains("== ${root}/a.txt ==\nA\n") && result.contains("error: cannot read ${root}/nope.txt") && display == result
+        let bad = ToolCall { id: "2", type: "function", function: ToolFunctionCall { name: "read", arguments: "{\"paths\": []}" } }
+        let (r, _, ok2) = run_tool(mut py, bad, "", { _ => () })
+        assert !ok2 && r == "error: bad arguments"
+        let non_array = ToolCall { id: "3", type: "function", function: ToolFunctionCall { name: "read", arguments: "{\"paths\": \"a.txt\"}" } }
+        let (r2, _, ok3) = run_tool(mut py, non_array, "", { _ => () })
+        assert !ok3 && r2 == "error: bad arguments"
+    }
+}
+
+test "call_display lists read paths one per line, indented under the first" {
+    let call = ToolCall { id: "1", type: "function", function: ToolFunctionCall { name: "read", arguments: "{\"paths\": [\"a.txt\", \"b.txt\", \"c.txt\"]}" } }
+    assert call_display(call) == "a.txt\n     b.txt\n     c.txt"
+}
+
+test "ToolCall.args parses string arrays in order and fails on non-arrays" {
+    let call = ToolCall { id: "1", type: "function", function: ToolFunctionCall { name: "read", arguments: "{\"paths\": [\"b\", \"a\"]}" } }
+    assert call.args("paths")? == ["b", "a"]
+    let bad = ToolCall { id: "2", type: "function", function: ToolFunctionCall { name: "read", arguments: "{\"paths\": \"a\"}" } }
+    assert try { bad.args("paths")?; false } catch { std.json.Bad { .. } => true }
+}

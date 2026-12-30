@@ -1,0 +1,121 @@
+namespace phi
+
+pub struct ModelInfo { id: Option<str>, context_window: Option<u64> }
+
+/// One streamed `tool_calls` fragment: a delta for the call at `index`,
+/// carrying only the fields present in this chunk (id/name usually once,
+/// `arguments` in pieces).
+pub struct CallFragment {
+    index: u64,
+    id: Option<str>,
+    type: Option<str>,
+    name: Option<str>,
+    arguments: Option<str>,
+}
+
+/// One SSE chunk's `choices[0].delta`: reasoning/content fragments and any
+/// tool-call fragments, in wire order.
+pub struct StreamDelta {
+    reasoning: str,
+    content: str,
+    fragments: Vec<CallFragment>,
+}
+
+priv fn elem_u64(elem: std.json.Cursor, keys: Vec<str>) -> Option<u64> fails { std.json.Bad } {
+    for key in keys {
+        if elem.opt_field(key)? is .Some(v) { let n = v.as_u64()?; if n > 0 { return .Some(n) } }
+    }
+    .None
+}
+
+/// First advertised model id and context window from a `GET /v1/models`
+/// body (`data[]`, falling back to the server's `models` alias). Context
+/// window is taken from the first entry advertising one, under any of the
+/// spellings servers use (`context_length`, `max_context_length`,
+/// `max_model_len`, `n_ctx`, or nested `meta.n_ctx`); `None` when absent.
+pub fn pick_model_info(body: str) -> Option<ModelInfo> fails { std.json.Bad } {
+    let id: Option<str> = .None
+    let context_window: Option<u64> = .None
+    for key in ["data", "models"] {
+        match std.json.Cursor.new(std.bytes.of_str(body)).opt_field(key)? {
+            .Some(list) => {
+                let cursor = list
+                loop {
+                    match cursor.next_elem()? {
+                        .Some(elem) => {
+                            if id is .None && elem.opt_str("id")? is .Some(m) && !m.is_empty() { id = .Some(m.clone()) }
+                            if context_window is .None {
+                                context_window = elem_u64(elem, ["context_length", "max_context_length", "context_window", "max_model_len", "n_ctx"])?
+                                if context_window is .None && elem.opt_field("meta")? is .Some(meta) { context_window = elem_u64(meta, ["n_ctx", "context_length", "max_context_length", "n_ctx_train"])? }
+                            }
+                            if id is .Some(_) && context_window is .Some(_) { return .Some(ModelInfo { id, context_window }) }
+                        },
+                        .None => break,
+                    }
+                }
+            },
+            .None => (),
+        }
+    }
+    if id is .Some(_) || context_window is .Some(_) { .Some(ModelInfo { id, context_window }) } else { .None }
+}
+
+pub fn parse_stream_chunk(body: str) -> StreamDelta fails { std.json.Bad } {
+    // Usage-only chunks carry `choices: []` (no delta); they are not errors.
+    let choices = std.json.Cursor.new(std.bytes.of_str(body)).field("choices")?
+    let first = match choices.next_elem()? {
+        .Some(c) => c,
+        .None => return StreamDelta { reasoning: "", content: "", fragments: [] },
+    }
+    let delta = first.field("delta")?
+    let reasoning = match delta.opt_str("reasoning_content")? {
+        .Some(r) if !r.is_empty() => r,
+        _ => delta.opt_str("reasoning")? ?? "",
+    }
+    let content = delta.opt_str("content")? ?? ""
+    let fragments: Vec<CallFragment> = []
+    match delta.opt_field("tool_calls")? {
+        .None => (),
+        .Some(c) => { let cursor = c; loop {
+            match cursor.next_elem()? {
+                .Some(elem) => {
+                    let index = match elem.opt_field("index")? { .Some(v) => v.as_u64()?, .None => 0 }
+                    let name: Option<str> = .None
+                    let arguments: Option<str> = .None
+                    match elem.opt_field("function")? {
+                        .Some(function) => {
+                            name = function.opt_str("name")?
+                            arguments = function.opt_str("arguments")?
+                        },
+                        .None => (),
+                    }
+                    fragments.push(CallFragment { index, id: elem.opt_str("id")?, type: elem.opt_str("type")?, name, arguments })
+                },
+                .None => break,
+            }
+        }
+        },
+    }
+    StreamDelta { reasoning, content, fragments }
+}
+
+/// Body of a `200` HTTP/1.x response, or fails on a bad status line / no header end.
+pub fn parse_http_response(raw: str) -> str fails { std.Malformed, std.NotFound } {
+    let sep = raw.find("\r\n\r\n")?
+    let status_line = raw[0..sep].lines()
+    if status_line.is_empty() || !status_line[0].starts_with("HTTP/") { fail std.Malformed { at: 0 } }
+    let parts = status_line[0].split(" ")
+    if parts.len() < 2 || parts[1] != "200" { fail std.Malformed { at: 0 } }
+    raw[sep + 4..raw.len]
+}
+
+pub fn parse_usage(body: str) -> Option<Usage> fails { std.json.Bad } {
+    let usage = match std.json.Cursor.new(std.bytes.of_str(body)).opt_field("usage")? {
+        .Some(u) => u,
+        .None => return .None,
+    }
+    let prompt = match usage.opt_field("prompt_tokens")? { .Some(v) => v.as_u64()?, .None => 0 }
+    let completion = match usage.opt_field("completion_tokens")? { .Some(v) => v.as_u64()?, .None => 0 }
+    let total = match usage.opt_field("total_tokens")? { .Some(v) => v.as_u64()?, .None => prompt + completion }
+    .Some(Usage { prompt_tokens: prompt, completion_tokens: completion, total_tokens: total })
+}

@@ -1,0 +1,36 @@
+namespace phi
+test "build_request encodes an OpenAI chat request with the `$` tool" {
+    let body = build_request_tools("m", [ChatMessage.user("hi there")])?
+    assert body.contains("\"model\":\"m\"")
+    assert body.contains("\"role\":\"user\"")
+    assert body.contains("hi there")
+    assert body.contains("\"reasoning_effort\":\"low\"")
+    assert body.contains("\"stream\":true")
+    assert body.contains("\"name\":\"$\"")
+    assert body.contains("\"command\"")
+}
+test "build_request offers `$` and `ipython`" {
+    let body = build_request_tools("m", [ChatMessage.user("edit it")])?
+    assert body.contains("\"name\":\"$\"") && body.contains("\"name\":\"ipython\"")
+    assert body.contains("\"code\"") && body.contains("python3")
+}
+test "tool round-trip messages encode without spurious fields" {
+    let call = ToolCall { id: "c1", type: "function", function: ToolFunctionCall { name: "$", arguments: "{\"command\":\"pwd\"}" } }
+    let body = build_request_tools("m", [
+        ChatMessage.user("where am i?"),
+        ChatMessage.assistant("", [call.clone()]),
+        ChatMessage.tool_result(call, "exit 0\n/home\n"),
+    ])?
+    assert body.contains("\"role\":\"tool\"")
+    assert body.contains("\"tool_call_id\":\"c1\"")
+    assert body.contains("\"name\":\"$\"")
+}
+
+test "build_request_tools escapes special characters in messages" {
+    let body = build_request_tools("m", [ChatMessage.user("a\"b\\c\nd")])?
+    assert body.contains("a\\\"b\\\\c\\nd")
+}
+test "build_request_tools with no messages still encodes" {
+    let body = build_request_tools("m", [])?
+    assert body.contains("\"messages\":[]")
+}

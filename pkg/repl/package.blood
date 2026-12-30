@@ -1,0 +1,7 @@
+Package {
+    name: "phi.repl"
+    version: "0.1.0"
+    caps: [.Fs, .Stdio, .Process, .Net, .Scheduler, .Clock]
+    test_caps: [.Fs, .Stdio, .Process, .Net, .Scheduler, .Clock]
+    deps: [Dep { name: "phi.core", source: .Path { path: "../core" }, caps: [] }, Dep { name: "phi.engine", source: .Path { path: "../engine" }, caps: [.Fs, .Process, .Net, .Scheduler, .Clock] }]
+}

@@ -1,0 +1,196 @@
+namespace phi
+
+/// What the server advertises on `GET /v1/models`, or `None` if unreachable /
+/// no model listed. Callers fall back rather than failing startup.
+priv fn fetch_model_info(port: u16) -> Option<ModelInfo> needs { std.sys.Net } fails { std.sys.IoError, std.Malformed, std.NotFound, std.json.Bad } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(std.os.Timespec { sec: 5, nsec: 0 }))?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, "GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nConnection: close\r\n\r\n")?
+    // Cap the model list: a local server should answer in a few KB.
+    pick_model_info(parse_http_response(recv_capped(fd, 1048576)?.to_str()?)?)?
+}
+
+priv struct AccCall {
+    index: u64,
+    id: str,
+    type: str,
+    name: str,
+    arguments: str,
+}
+
+priv fn accumulate_fragment(calls: Vec<AccCall>, frag: CallFragment) -> Vec<AccCall> {
+    let out = calls.clone()
+    for i: u64 in 0..out.len() {
+        if out[i].index == frag.index {
+            if frag.id is .Some(id) { out[i].id = id.clone() }
+            if frag.type is .Some(t) { out[i].type = t.clone() }
+            if frag.name is .Some(n) { out[i].name = n.clone() }
+            if frag.arguments is .Some(a) { out[i].arguments.push(a) }
+            return move out
+        }
+    }
+    out.push(AccCall {
+        index: frag.index,
+        id: frag.id.clone() ?? "",
+        type: frag.type.clone() ?? "function",
+        name: frag.name.clone() ?? "",
+        arguments: frag.arguments.clone() ?? "",
+    })
+    move out
+}
+
+priv fn finish_calls(calls: Vec<AccCall>) -> Vec<ToolCall> {
+    let out: Vec<ToolCall> = []
+    for call in calls {
+        // A fragment carrying only an index (no name ever arrived) is not a
+        // callable call; drop it rather than inventing an empty-named one.
+        if call.name.is_empty() { continue }
+        out.push(ToolCall { id: call.id.clone(), type: call.type.clone(), function: ToolFunctionCall { name: call.name.clone(), arguments: call.arguments.clone() } })
+    }
+    out
+}
+
+priv struct StreamState { content: str, reasoning: str, calls: Vec<AccCall>, started: bool }
+
+pub fn StreamState.process_data(move s: StreamState, data: str, emit: |ChatEvent| -> ()) -> StreamState fails { std.json.Bad } {
+    let content = s.content
+    let reasoning = s.reasoning
+    let calls = s.calls
+    let started = s.started
+    if data != "[DONE]" {
+        if parse_usage(data)? is .Some(usage) { emit(.Usage { usage }) }
+        let delta = parse_stream_chunk(data)?
+        if !delta.reasoning.is_empty() {
+            if !started { started = true; emit(.ReasoningStart { }) }
+            reasoning.push(delta.reasoning)
+            emit(.ReasoningDelta { text: delta.reasoning })
+        }
+        // Stream content as generated even when tool calls arrive in
+        // this or a later chunk of the same round: text alongside a
+        // tool call is still output the user should keep, not a
+        // speculative preamble to retract. (History still drops the
+        // round's text when calls are present; see `request_streaming`.)
+        for frag in delta.fragments {
+            calls = accumulate_fragment(calls, frag)
+            if frag.arguments is .Some(_) {
+                // Snapshot the accumulated call so far: front ends show the
+                // call growing instead of waiting for the final `ToolCall`.
+                for c in calls.view_of() {
+                    if c.index == frag.index { emit(.ToolCallDelta { name: c.name.clone(), args: call_display_partial(c.name, c.arguments), index: c.index }) }
+                }
+            }
+        }
+        content.push(delta.content)
+        if !delta.content.is_empty() {
+            emit(.ContentDelta { text: delta.content.clone() })
+        }
+    }
+    StreamState { content: content.clone(), reasoning: reasoning.clone(), calls: calls.clone(), started }
+}
+
+/// Read until EOF, failing if the total exceeds `cap`. Shared by the
+/// model-list and streaming fetches so the recv loop / cap check lives once.
+priv fn recv_capped(fd: std.os.Fd, cap: u64) -> std.bytes.Bytes needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    let buf = std.bytes.Bytes.with_capacity(8192)
+    loop {
+        let chunk = std.bytes.Bytes.with_capacity(8192)
+        let n = std.sys.Net.recv_upto(fd, mut chunk, 8192)?
+        if n == 0 { break }
+        buf.push_bytes(chunk.view_of()[0..n])
+        if buf.len() > cap { fail std.Malformed { at: 0 } }
+    }
+    move buf
+}
+
+/// Strip a trailing CR and `data:` prefix; None for non-data lines.
+priv fn sse_payload(line: str) -> Option<str> {
+    let stripped = if line.ends_with("\r") { line[0..line.len() - 1].clone() } else { line }
+    if stripped.starts_with("data: ") { .Some(stripped[6..].clone()) }
+    else if stripped.starts_with("data:") { .Some(stripped[5..].clone()) }
+    else { .None }
+}
+
+/// Handle one SSE line (with or without terminating newline). Returns
+/// (state, done); done on [DONE]. Used for both newline-terminated and
+/// trailing unterminated lines.
+pub fn StreamState.handle_sse_line(move s: StreamState, line: str, emit: |ChatEvent| -> ()) -> (StreamState, bool) fails { std.json.Bad } {
+    match sse_payload(line) {
+        .Some("[DONE]") => (move s, true),
+        .Some(payload) => (s.process_data(payload, emit)?, false),
+        .None => (move s, false),
+    }
+}
+
+/// Byte offset of `needle` in `buf`, or None. Byte-level so header
+/// scanning works on a partial chunk without decoding UTF-8.
+priv fn find_seq(buf: std.bytes.Bytes, needle: [u8]) -> Option<u64> {
+    if needle.is_empty() || buf.len() < needle.len() { return .None }
+    let from: u64 = 0
+    while from + needle.len() <= buf.len() {
+        let at = std.bytes.find_byte(buf.view_of(), from, buf.len(), needle[0])
+        if at + needle.len() > buf.len() { return .None }
+        if buf.view_of()[at..at + needle.len()].to_vec() == needle.to_vec() { return .Some(at) }
+        from = at + 1
+    }
+    .None
+}
+
+/// Drain newline-terminated lines from `buf`, leaving any partial line
+/// for the next chunk (or the trailing-line handling at EOF).
+priv fn drain_lines(mut buf: std.bytes.Bytes) -> Vec<str> fails { std.Malformed } {
+    let out: Vec<str> = []
+    while true {
+        let at = std.bytes.find_byte(buf.view_of(), 0, buf.len(), 10u8)
+        if at == buf.len() { break }
+        out.push(buf.to_str_range(0, at)?)
+        buf.consume(at + 1)
+    }
+    move out
+}
+
+priv fn request_streaming(cfg: Config, messages: Vec<ChatMessage>, emit: |ChatEvent| -> ()) -> Reply needs { std.sys.Net } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let body = build_request_tools(cfg.model, messages)?
+    let request = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:${cfg.port}\r\nContent-Type: application/json\r\nContent-Length: ${std.bytes.of_str(body).len()}\r\nConnection: close\r\n\r\n$body"
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(cfg.port), .Some(std.os.Timespec { sec: 5, nsec: 0 }))?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, request)?
+    let buf = std.bytes.Bytes.with_capacity(8192)
+    let total: u64 = 0
+    let headers_done = false
+    let state = StreamState { content: "", reasoning: "", calls: [], started: false }
+    let done = false
+    // Read chunk-by-chunk and feed complete SSE lines as soon as they
+    // arrive, instead of buffering the whole reply until EOF.
+    while !done {
+        let chunk = std.bytes.Bytes.with_capacity(8192)
+        let n = std.sys.Net.recv_upto(fd, mut chunk, 8192)?
+        if n == 0 { break }
+        total += n
+        if total > 16777216 { fail std.Malformed { at: 0 } }
+        buf.push_bytes(chunk.view_of()[0..n])
+        if !headers_done {
+            let Some(sep) = find_seq(buf, [13u8, 10, 13, 10]) else { continue }
+            let status_line = buf.to_str_range(0, sep)?.lines()
+            let parts = if status_line.is_empty() { [] } else { status_line[0].split(" ") }
+            if parts.len() < 2 || parts[1] != "200" { fail std.Malformed { at: 0 } }
+            buf.consume(sep + 4)
+            headers_done = true
+        }
+        for line in drain_lines(mut buf)? {
+            let (next, is_done) = state.handle_sse_line(line, emit)?
+            state = next
+            if is_done { done = true; break }
+        }
+    }
+    if !headers_done { return Reply { content: "", reasoning: "", calls: [] } }
+    if !done && buf.len() > 0 {
+        let (next, _) = state.handle_sse_line(buf.to_str()?, emit)?
+        state = next
+    }
+    let calls = finish_calls(state.calls)
+    // Content was already streamed as it arrived via ContentDelta, so it
+    // stays visible; only Reply.content (history) is dropped when tool
+    // calls are present, since record_results stores the call turn.
+    if state.started { emit(.ReasoningEnd { }) }
+    Reply { content: if calls.is_empty() { state.content } else { "" }, reasoning: state.reasoning, calls }
+}

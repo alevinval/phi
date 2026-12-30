@@ -1,0 +1,32 @@
+namespace phi
+
+/// Engine handle: owns the conversation `Session` and the ipython
+/// `PythonSession`. Front ends only use `Engine.new`/`Engine.reset`/
+/// `Engine.submit`/`Engine.close`; the driver (`chat_events*`)
+/// stays internal.
+pub struct Engine {
+    cfg: Config,
+    session: Session,
+    py: PythonSession,
+}
+
+pub fn Engine.new(move cfg: Config) -> Engine needs { std.sys.Fs } {
+    Engine { cfg, session: Session.new(cfg, load_agents(), load_gitignore()), py: PythonSession.new() }
+}
+
+pub fn Engine.reset(mut e: Engine) needs { std.sys.Process, std.sys.Fs } {
+    e.session = Session.new(e.cfg, load_agents(), load_gitignore())
+    PythonSession.reset(move e.py)
+    e.py = PythonSession.new()
+}
+
+pub fn Engine.close(move e: Engine) needs { std.sys.Process } {
+    PythonSession.close(move e.py)
+}
+
+pub fn Engine.submit(mut e: Engine, prompt: str, emit: |ChatEvent| -> ()) -> str needs { std.sys.Net, std.sys.Process, std.sys.Clock, std.tasks.Tasks, std.sys.Fs } fails { LlmError } {
+    // Front ends keep a plain `str`; both outcomes carry the terminal text.
+    match chat_events_checked(e.cfg, mut e.session, mut e.py, prompt, emit)? {
+        .Done { text } | .Exhausted { text } => text,
+    }
+}

@@ -1,0 +1,34 @@
+namespace phi
+
+/// Exit outcome of a child process (bash or ipython). Success is silent in output; failure is
+/// kept structured so front ends can colour it and the model can be told.
+@derive(Copy)
+pub enum ExecStatus {
+    Ok,
+    Code { code: u8 },
+    Signal { number: u8 },
+    Unknown,
+}
+
+/// Raw stdout+stderr (no status line) plus the exit outcome. Never fails
+/// on non-zero exit; spawn failures fail { std.sys.IoError }.
+/// Shared by bash and ipython: both are child processes, not bash-specific.
+pub struct ExecResult {
+    output: str,
+    status: ExecStatus,
+}
+
+
+/// Model-facing rendering: raw output, with a trailing status line only
+/// when the process did not succeed (a successful run adds nothing).
+pub fn ExecResult.text(r: ExecResult) -> str {
+    let out = r.output.clone()
+    if r.status is .Ok { return out }
+    if !out.is_empty() && !out.ends_with("\n") { out.push("\n") }
+    match r.status {
+        .Ok => out,
+        .Code { code } => { out.push("exit $code\n"); out },
+        .Signal { number } => { out.push("killed by signal $number\n"); out },
+        .Unknown => { out.push("unknown exit status\n"); out },
+    }
+}

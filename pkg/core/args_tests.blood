@@ -1,0 +1,12 @@
+namespace phi
+
+test "parse_args classifies argv" {
+    assert parse_args([]) is .Interactive
+    assert parse_args(["hello"]) is .SingleShot { prompt } && prompt == "hello"
+    assert parse_args(["-x"]) is .UsageError
+    assert parse_args(["a", "b"]) is .UsageError
+}
+
+test "PROMPT is the REPL prompt" {
+    assert PROMPT == "phi> "
+}

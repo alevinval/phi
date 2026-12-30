@@ -1,0 +1,50 @@
+namespace phi
+
+test "Engine.new seeds a fresh system-only session" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs } {
+    let e = Engine.new(Config.default())
+    assert e.session.messages.len() == 1 && e.session.messages[0].role == "system"
+    assert e.session.rounds == 0 && e.session.max_rounds == DEFAULT_MAX_ROUNDS
+    assert e.py.child is .None
+    e.close()
+    }
+}
+
+test "Engine.new appends AGENTS.md when present" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs } {
+        let e = Engine.new(Config.default())
+        assert e.session.messages[0].content is .Some(c) && c.contains("## Project instructions (from AGENTS.md)")
+        e.close()
+    }
+}
+
+test "Engine.new appends .gitignore when present" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs } {
+        let e = Engine.new(Config.default())
+        assert e.session.messages[0].content is .Some(c) && c.contains("## Ignored files (from .gitignore)")
+        e.close()
+    }
+}
+
+test "Engine.reset creates a fresh session" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs } {
+        let e = Engine.new(Config.default())
+        e.session.append_prompt("first")
+        assert e.session.messages.len() == 2
+        e.reset()
+        assert e.session.messages.len() == 1 && e.session.messages[0].role == "system"
+        assert e.session.rounds == 0
+        e.close()
+    }
+}
+
+test "Engine.close is safe on a fresh engine and after reset" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs } {
+        Engine.new(Config.default()).close()
+        let e = Engine.new(Config.default())
+        e.reset()
+        assert e.session.messages.len() == 1 && e.session.messages[0].role == "system"
+        e.close()
+    }
+}
+

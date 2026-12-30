@@ -1,0 +1,10 @@
+namespace phi
+
+/// Unified error taxonomy for front ends: the only LLM failures callers
+/// should handle. Internal transport/parse errors are mapped here, once.
+@derive(Copy)
+pub enum LlmError {
+    Unreachable,
+    BadResponse,
+}
+

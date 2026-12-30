@@ -1,0 +1,129 @@
+namespace phi
+
+/// Persistent `python3` for `ipython`: state (variables, imports) survives
+/// between calls. Host sends code + `__PHI_END__`; driver execs in shared
+/// globals then prints `__PHI_DONE__:<0|1>`. Exact code `__phi_reset__`
+/// aborts and restarts the process. Helpers (read/glob/grep/
+/// run/diff/write/edit) and top-level `return` (JSON result line) are preloaded.
+/// `os`, `json`, `subprocess` and `Path` (from `pathlib`) are also preloaded.
+pub struct PythonSession {
+    child: Option<std.sys.IoChild>,
+    cwd: str,
+}
+
+pub fn PythonSession.new() -> PythonSession { PythonSession { child: .None, cwd: "" } }
+
+pub fn PythonSession.with_cwd(cwd: str) -> PythonSession { PythonSession { child: .None, cwd: cwd.clone() } }
+
+pub fn PythonSession.close(move s: PythonSession) needs { std.sys.Process } { PythonSession.reset(move s) }
+
+pub fn PythonSession.reset(move s: PythonSession) needs { std.sys.Process } {
+    let PythonSession { child, cwd: _ } = move s
+    match move child {
+        .Some(c) => std.sys.IoChild.abort(move c),
+        .None => (),
+    }
+}
+
+const DRIVER: str = "
+import sys, os, json, traceback, subprocess, glob as _glob
+from pathlib import Path
+sys.stderr = sys.stdout
+def read(p): return open(p, encoding='utf-8').read()
+def glob(pat): return sorted(_glob.glob(pat, recursive=True))
+def grep(pat, paths=None):
+    import re
+    rx = re.compile(pat); out = []
+    for p in (paths or glob('**/*')):
+        try: lines = open(p, encoding='utf-8', errors='ignore').read().splitlines()
+        except Exception: continue
+        for i, line in enumerate(lines, 1):
+            if rx.search(line): out.append(p+':'+str(i)+':'+line)
+    return out
+def run(cmd):
+    r = subprocess.run(cmd, shell=True, capture_output=True, text=True)
+    return dict(code=r.returncode, stdout=r.stdout, stderr=r.stderr)
+def diff(path, new_text):
+    import difflib
+    try: old = read(path).splitlines(True)
+    except Exception: old = []
+    return ''.join(difflib.unified_diff(old, new_text.splitlines(True), fromfile='a/'+path, tofile='b/'+path))
+def write(path, text):
+    d = diff(path, text)
+    open(path, 'w', encoding='utf-8').write(text)
+    return d
+def edit(path, old, new):
+    text = read(path)
+    if text.count(old) != 1: raise ValueError('edit: expected exactly one occurrence in '+path)
+    return write(path, text.replace(old, new))
+G = dict(__name__=chr(95)+chr(95)+chr(112)+chr(104)+chr(105)+chr(95)+chr(95), __builtins__=__builtins__, os=os, json=json, subprocess=subprocess, Path=Path, read=read, glob=glob, grep=grep, run=run, diff=diff, write=write, edit=edit)
+while True:
+    buf = []
+    while True:
+        line = sys.stdin.readline()
+        if not line: sys.exit(0)
+        if line.strip() == '__PHI_END__': break
+        buf.append(line)
+    code = ''.join(buf); status = 0
+    try:
+        try: exec(compile(code, '<python>', 'exec'), G)
+        except SyntaxError as e:
+            if 'return' not in str(e): raise
+            import ast as _ast
+            _names = sorted({n.id for n in _ast.walk(_ast.parse(code)) if isinstance(n, _ast.Name) and isinstance(n.ctx, _ast.Store)})
+            _pre = '    global ' + ', '.join(_names) + '\\n' if _names else ''
+            src = 'def __phi_main():\\n' + _pre + ''.join('    '+l if l.strip() else l for l in code.splitlines(True))
+            exec(compile(src, '<python>', 'exec'), G)
+            v = G['__phi_main']()
+            if v is not None:
+                try: print('__PHI_RESULT__:' + json.dumps(v))
+                except Exception: print('__PHI_RESULT__:' + repr(v))
+    except BaseException:
+        traceback.print_exc(); status = 1
+    print('__PHI_DONE__:'+str(status), flush=True)
+"
+
+
+pub fn PythonSession.run(mut s: PythonSession, code: str, emit: |str| -> ()) -> ExecResult needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    if code == "__phi_reset__" { let cwd = s.cwd.clone(); PythonSession.reset(move s); s = PythonSession.with_cwd(cwd); return ExecResult { output: "session reset\n", status: .Ok } }
+    let handle = match move s.child {
+        .Some(c) => c,
+        .None => {
+            let cmd: std.sys.Command = std.sys.command("python3")
+            std.sys.arg(mut cmd, "-u")
+            std.sys.arg(mut cmd, "-c")
+            std.sys.arg(mut cmd, DRIVER)
+            if !s.cwd.is_empty() { std.sys.in_dir(mut cmd, s.cwd) }
+            try { std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())? } catch { std.sys.IoError { kind, path } => { s.child = .None; fail std.sys.IoError { kind, path } } }
+        },
+    }
+    let payload = code.clone(); if !payload.ends_with("\n") { payload.push("\n") }
+    payload.push("__PHI_END__\n")
+    let write_ok = try { std.sys.IoChild.write_all(mut handle, payload)?; true } catch { std.sys.IoError { .. } => false }
+    if !write_ok { std.sys.IoChild.abort(move handle); s.child = .None; return ExecResult { output: "write failed\n", status: .Code { code: 99u8 } } }
+    let deadline = std.sys.Clock.now() + 120_000_000_000u64
+    let out = ""
+    while true {
+        let remaining = if deadline > std.sys.Clock.now() { deadline - std.sys.Clock.now() } else { 0u64 }
+        if remaining == 0u64 { std.sys.IoChild.abort(move handle); s.child = .None; let r = ExecResult { output: out, status: .Code { code: 124u8 } }; return r }
+        let buf = std.bytes.Bytes.with_capacity(8192)
+        let n = try { std.sys.IoChild.read_stdout_some(mut handle, mut buf)? } catch { std.sys.IoError { .. } => 0u64 }
+        if n == 0u64 { std.sys.IoChild.abort(move handle); s.child = .None; return ExecResult { output: out, status: .Unknown } }
+        let chunk = std.sys.decode_utf8_lossy(std.bytes.Bytes.into_vec(move buf))
+        emit(chunk.clone())
+        out.push(chunk)
+        // DONE is a whole line; scan for it in accumulated output.
+        if out.contains("\n__PHI_DONE__:") || out.starts_with("__PHI_DONE__:") {
+            // Keep only up to and including the DONE line; strip marker.
+            let idx = out.find("__PHI_DONE__:") ?? 0u64
+            let body = out[0..idx].clone()
+            let rest = if idx + 13u64 < out.len() { out[idx + 13u64..out.len()] } else { "" }
+            let status = if rest.starts_with("1") { ExecStatus.Code { code: 1u8 } } else { ExecStatus.Ok }
+            let body = if !body.is_empty() && !body.ends_with("\n") { let b = body.clone(); b.push("\n"); b } else { body }
+            s.child = .Some(handle)
+            return ExecResult { output: body, status }
+        }
+    }
+    std.sys.IoChild.abort(move handle); s.child = .None
+    ExecResult { output: out, status: .Unknown }
+}
