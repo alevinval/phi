@@ -1,5 +1,14 @@
 namespace phi
 
+test "current_system_prompt matches the seeded session prompt" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs } {
+        let cfg = Config.default()
+        let e = Engine.new(cfg.clone())
+        assert e.session.messages[0].content is .Some(c) && c == current_system_prompt(cfg)
+        e.close()
+    }
+}
+
 test "Engine.new seeds a fresh system-only session" {
     provide { std.sys.SystemProcess, std.sys.SystemFs } {
     let e = Engine.new(Config.default())

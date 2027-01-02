@@ -10,11 +10,12 @@ pub struct Session {
     pub max_rounds: u64,
 }
 
-/// Seed the system prompt so it is not repeated (and its model attribution
-/// cannot drift) on later prompts; the budget is snapshotted from `cfg`.
-pub fn Session.new(cfg: Config, agents: Option<str>, gitignore: Option<str>) -> Session {
+/// Seed the system prompt (built by the `phi.prompt` package) so it is
+/// not repeated (and its model attribution cannot drift) on later
+/// prompts; the budget is snapshotted from `cfg`.
+pub fn Session.new(cfg: Config, move system_prompt: str) -> Session {
     Session {
-        messages: [ChatMessage { role: "system", content: .Some(system_prompt(agents, gitignore)) }],
+        messages: [ChatMessage { role: "system", content: .Some(system_prompt) }],
         rounds: 0,
         max_rounds: cfg.max_rounds,
     }

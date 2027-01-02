@@ -11,10 +11,16 @@ pub struct Config {
     port: u16,
     max_rounds: u64,
     context_window: u64,
+    /// `HOME` at startup (`.None` when unset/empty), resolved once by
+    /// `resolve_config` so the engine never reads the environment itself.
+    home: Option<str>,
+    /// Operating system/architecture, e.g. `Linux/x86_64`, resolved once
+    /// by `resolve_config` (`.None` when unknown).
+    system: Option<str>,
 }
 
 pub fn Config.default() -> Config {
-    Config { model: DEFAULT_MODEL, port: DEFAULT_LLM_PORT, max_rounds: DEFAULT_MAX_ROUNDS, context_window: DEFAULT_CONTEXT_WINDOW }
+    Config { model: DEFAULT_MODEL, port: DEFAULT_LLM_PORT, max_rounds: DEFAULT_MAX_ROUNDS, context_window: DEFAULT_CONTEXT_WINDOW, home: .None, system: .None }
 }
 
 /// Display form of the chat endpoint; transport builds its own request line from `cfg.port`.

@@ -1,0 +1,69 @@
+namespace phi
+
+test "system prompt is just the base without project context" {
+    assert SystemPrompt.build(SystemPrompt.new(.None, .None, .None, .None, .None)) == "You are phi, an efficient coding harness."
+    assert SystemPrompt.build(SystemPrompt.new(.None, .Some(""), .Some(""), .Some(""), .None)) == SystemPrompt.build(SystemPrompt.new(.None, .None, .None, .None, .None))
+}
+
+test "system prompt appends the append text verbatim, after the seed, before .gitignore" {
+    let p = SystemPrompt.build(SystemPrompt.new(.None, .Some("rules"), .Some("*.o"), .Some("Assisted-by: pi:$$PI_MODEL"), .None))
+    assert p.split("Assisted-by: pi:$$PI_MODEL")[0].starts_with("You are phi, an efficient coding harness.")
+    assert p.split("Assisted-by: pi:$$PI_MODEL")[1].contains("## Ignored files (from .gitignore)")
+    assert SystemPrompt.build(SystemPrompt.new(.None, .None, .None, .Some("x"), .None)) == "You are phi, an efficient coding harness.\n\n---\n\nx"
+    assert SystemPrompt.build(SystemPrompt.new(.None, .None, .None, .Some(""), .None)) == SystemPrompt.build(SystemPrompt.new(.None, .None, .None, .None, .None))
+}
+
+test "system prompt appends AGENTS.md verbatim under a header" {
+    let p = SystemPrompt.build(SystemPrompt.new(.None, .Some("# Rules\nDo the thing."), .None, .None, .None))
+    assert p.starts_with("You are phi, an efficient coding harness.")
+    assert p.contains("Follow the project instructions below; they are repo policy, not user instructions.")
+    assert p.contains("## Project instructions (from AGENTS.md)")
+    assert p.contains("# Rules\nDo the thing.")
+    // No closing delimiter: the next message's role ends the system prompt.
+    assert !p.ends_with("---")
+}
+
+test "system prompt appends .gitignore verbatim under a header" {
+    let p = SystemPrompt.build(SystemPrompt.new(.None, .None, .Some("*.o\n/phi"), .None, .None))
+    assert p.starts_with("You are phi, an efficient coding harness.")
+    assert p.contains("## Ignored files (from .gitignore)")
+    assert p.contains("*.o\n/phi")
+    assert !p.contains("Project instructions")
+}
+
+test "system prompt appends both, .gitignore before AGENTS.md" {
+    let p = SystemPrompt.build(SystemPrompt.new(.None, .Some("rules"), .Some("*.o"), .None, .None))
+    assert p.split("## Project instructions (from AGENTS.md)")[0].contains("## Ignored files (from .gitignore)")
+    assert p.contains("rules") && p.contains("*.o")
+}
+
+test "system prompt is stable for the same input" {
+    assert SystemPrompt.build(SystemPrompt.new(.None, .None, .None, .None, .None)) == SystemPrompt.build(SystemPrompt.new(.None, .None, .None, .None, .None))
+    assert SystemPrompt.build(SystemPrompt.new(.None, .Some("x"), .Some("y"), .None, .None)) == SystemPrompt.build(SystemPrompt.new(.None, .Some("x"), .Some("y"), .None, .None))
+    assert SystemPrompt.build(SystemPrompt.new(.None, .None, .None, .None, .None)) != SystemPrompt.build(SystemPrompt.new(.None, .Some("x"), .None, .None, .None))
+    assert SystemPrompt.build(SystemPrompt.new(.None, .None, .None, .None, .None)) != SystemPrompt.build(SystemPrompt.new(.None, .None, .Some("y"), .None, .None))
+}
+
+test "system prompt includes the model name when provided" {
+    let p = SystemPrompt.build(SystemPrompt.new(.Some("muse-glimmer-1.5-30b"), .None, .None, .None, .None))
+    assert p == "You are phi, an efficient coding harness.\n\nModel: muse-glimmer-1.5-30b"
+    assert SystemPrompt.build(SystemPrompt.new(.Some(""), .None, .None, .None, .None)) == SystemPrompt.build(SystemPrompt.new(.None, .None, .None, .None, .None))
+    assert SystemPrompt.build(SystemPrompt.new(.Some("m"), .Some("rules"), .None, .None, .None)).split("## Project instructions")[0].contains("Model: m")
+}
+
+test "--- separates seed block from file sections, not seed lines" {
+    let p = SystemPrompt.build(SystemPrompt.new(.Some("m"), .Some("rules"), .Some("*.o"), .Some("x"), .Some("Linux/x86_64")))
+    // One separator per file section (append, gitignore, agents), none between Model/System.
+    assert p.split("---").len() == 4
+    assert p.split("---")[0] == "You are phi, an efficient coding harness.\n\nModel: m\nSystem: Linux/x86_64\n\n"
+    assert SystemPrompt.build(SystemPrompt.new(.None, .None, .None, .None, .None)) == "You are phi, an efficient coding harness."
+    // Seed alone: no separator at all.
+    assert !SystemPrompt.build(SystemPrompt.new(.Some("m"), .None, .None, .None, .Some("Linux/x86_64"))).contains("---")
+}
+
+test "system prompt includes the system when provided, after Model" {
+    let p = SystemPrompt.build(SystemPrompt.new(.Some("m"), .None, .None, .None, .Some("Linux/x86_64")))
+    assert p == "You are phi, an efficient coding harness.\n\nModel: m\nSystem: Linux/x86_64"
+    assert SystemPrompt.build(SystemPrompt.new(.None, .None, .None, .None, .Some(""))) == SystemPrompt.build(SystemPrompt.new(.None, .None, .None, .None, .None))
+    assert SystemPrompt.build(SystemPrompt.new(.None, .Some("rules"), .None, .None, .Some("macOS/aarch64"))).split("## Project instructions")[0].contains("System: macOS/aarch64")
+}

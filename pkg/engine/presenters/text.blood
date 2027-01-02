@@ -22,13 +22,11 @@ pub fn context_usage_text(used: u64, limit: u64) -> str {
 }
 
 pub fn status_line(cfg: Config, busy: bool, usage: Option<Usage>, session_prompt: u64, session_completion: u64) -> str {
-    let model = cfg.model
-    let limit = cfg.context_window
-    let state = if busy { "busy" } else { "idle" }
+    let state = if busy { "working" } else { "idle" }
     let ctx = match usage {
-        .Some(u) => context_usage_text(u.prompt_tokens, limit),
+        .Some(u) => context_usage_text(u.prompt_tokens, cfg.context_window),
         .None => "ctx —",
     }
     let session = if session_prompt + session_completion == 0 { "" } else { " · session ↑${format_tokens(session_prompt)} ↓${format_tokens(session_completion)}" }
-    "● ${cfg.llm_endpoint()} · model: ${model} · ${state} · ${ctx}${session}"
+    "${state} · ${ctx}${session}"
 }

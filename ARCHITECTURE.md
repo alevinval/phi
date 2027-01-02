@@ -1,6 +1,6 @@
 # Architecture
 
-Clean architecture, adapted to Blood: a workspace of five packages under
+Clean architecture, adapted to Blood: a workspace of six packages under
 `pkg/`, sharing one `namespace phi`. Boundaries are package boundaries,
 enforced by each package's `deps` and capability (`caps`) declarations in
 `package.blood`, and by `blood check`.
@@ -8,12 +8,14 @@ enforced by each package's `deps` and capability (`caps`) declarations in
 ## Dependency rule (one-way)
 
 ```
-core <- tools <- engine <- tui-app, repl
+core <- prompt <- engine <- tui-app, repl
+  \           (tools also depend only on core)
 ```
 
 - `phi.core` depends on nothing.
 - `phi.tools` depends only on `phi.core`.
-- `phi.engine` depends only on `phi.core` and `phi.tools`.
+- `phi.prompt` depends only on `phi.core`; it assembles the seeded system prompt from loaded context.
+- `phi.engine` depends only on `phi.core`, `phi.tools`, and `phi.prompt`.
 - `phi.tui` depends on `phi.engine` and on `phi.repl` for the non-TTY
   front end, and directly on `phi.core` only for shared contract types
   and dispatch. It must not depend on `phi.tools`.
@@ -27,7 +29,8 @@ Nothing depends upward: a layer never imports from a layer above it.
 
 | Layer | Package | Responsibility |
 |---|---|---|
-| Core | `phi.core` | Pure domain logic: messages, agent decisions, config values, dispatch, errors, prompt. No host effects. |
+| Core | `phi.core` | Pure domain logic: messages, agent decisions, config values, dispatch, errors. No host effects. |
+| Prompt | `phi.prompt` | System-prompt construction: static identity plus loaded dynamic context, in fixed order. |
 | Tools | `phi.tools` | Executing tools and the tool catalog the model sees. Host effects only through the capabilities it is granted. |
 | Engine | `phi.engine` | Driving a conversation: transport, request encoding, config resolution, and presentation of engine results. Owns the session and tool-execution sessions; exposes one public API to front ends. |
 | Front end | `phi.tui` | Composition root and the TUI UI. Consumes only the engine's public API plus the shared core contract; rendering, input, and threading live here. |

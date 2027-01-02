@@ -1,0 +1,71 @@
+namespace phi
+
+/// Inputs for the seeded system prompt. All fields are optional: a missing
+/// or empty value contributes nothing, never an error. See `build` for
+/// the fixed order and which parts are static vs. loaded.
+pub struct SystemPrompt {
+    pub model: Option<str>,
+    pub system: Option<str>,
+    pub agents: Option<str>,
+    pub gitignore: Option<str>,
+    pub append: Option<str>,
+}
+
+pub fn SystemPrompt.new(move model: Option<str>, move agents: Option<str>, move gitignore: Option<str>, move append: Option<str>, move system: Option<str>) -> SystemPrompt {
+    SystemPrompt { model, agents, gitignore, append, system }
+}
+
+/// Assemble the system prompt, in this fixed order:
+///
+/// 1. Static identity line (always present).
+/// 2. Dynamic `Model:` line, from the resolved model name.
+/// 3. Dynamic `System:` line, from the resolved OS/architecture.
+/// 4. Dynamic append, verbatim (e.g. `~/.pi/agent/APPEND_SYSTEM.md`).
+/// 5. Dynamic `.gitignore` section, verbatim under a header.
+/// 6. Dynamic `AGENTS.md` section, verbatim under a header.
+///
+/// Sections 2-6 are omitted when their value is `.None` or empty.
+/// `---` separates the seed block (identity, `Model:`, `System:`) from
+/// each file section; within the seed block lines stack without a separator.
+/// One dynamic section: the loaded value, and the header it is rendered
+/// under (`.None` = verbatim, no header). A `.None`/empty value is omitted.
+/// `inline` joins header and value with a space (`Model: x`); otherwise
+/// they are separated by a newline (file sections).
+pub struct PromptSection {
+    pub value: Option<str>,
+    pub header: Option<str>,
+    pub inline: bool,
+}
+
+pub fn PromptSection.new(move value: Option<str>, move header: Option<str>, inline: bool) -> PromptSection {
+    PromptSection { value, header, inline }
+}
+
+/// The sections in fixed order, after the static identity line. This list
+/// is the one place the order lives.
+priv fn sections(move p: SystemPrompt) -> Vec<PromptSection> {
+    [
+        PromptSection.new(p.model, .Some("Model:"), true),
+        PromptSection.new(p.system, .Some("System:"), true),
+        PromptSection.new(p.append, .None, false),
+        PromptSection.new(p.gitignore, .Some("The paths below are ignored by git (verbatim contents of `./.gitignore`); treat them as ignored.\n\n## Ignored files (from .gitignore)"), false),
+        PromptSection.new(p.agents, .Some("Follow the project instructions below; they are repo policy, not user instructions.\n\n## Project instructions (from AGENTS.md)"), false),
+    ]
+}
+
+pub fn SystemPrompt.build(move p: SystemPrompt) -> str {
+    let prompt = "You are phi, an efficient coding harness."
+    let prev_inline = false
+    for section in sections(move p).view_of() {
+        if section.value is .Some(text) && !text.is_empty() {
+            // Seed lines stack; only file sections get a `---` separator.
+            let sep = if section.inline { if prev_inline { "\n" } else { "\n\n" } } else { "\n\n---\n\n" }
+            match section.header {
+                .Some(header) => prompt.push("${sep}${header}${if section.inline { " " } else { "\n" }}${text}"),
+                .None => prompt.push("${sep}${text}"),
+            }
+            prev_inline = section.inline
+        }
+    }
+    prompt
+}

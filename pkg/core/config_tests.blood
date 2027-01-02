@@ -5,6 +5,7 @@ test "default_config matches documented defaults" {
     assert cfg.model == "muse-glimmer-1.5-30b" && cfg.port == 8080
     assert cfg.max_rounds == 100 && cfg.context_window == 131072
     assert cfg.llm_endpoint() == "http://127.0.0.1:8080/v1/chat/completions"
+    assert cfg.home is .None && cfg.system is .None
 }
 
 test "llm_endpoint uses cfg port" {

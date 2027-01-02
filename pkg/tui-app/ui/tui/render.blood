@@ -2,6 +2,13 @@ namespace phi
 
 priv fn bg_color() -> ui.tokens.PackedColor { ui.tokens.PackedColor.hex(0x1e2e3fu32) }
 priv fn fg_color() -> ui.tokens.PackedColor { ui.tokens.PackedColor.hex(0xffffffu32) }
+priv fn separator_color() -> ui.tokens.PackedColor { ui.tokens.PackedColor.hex(0x4d9fffu32) }
+
+/// One below-transcript separator row; `draw` emits exactly two (one above
+/// the input, one above the status line) — see `BELOW_TRANSCRIPT_ROWS`.
+priv fn draw_separator(mut v: tui.View<UiMsg>) {
+    v.text(input_separator(v.width()), .{ foreground: separator_color(), background: bg_color(), width: .Fill })
+}
 
 /// Dark theme re-skinned: every surface `#1E2E3F`, main text `#FFFFFF`.
 /// Secondary text keeps its `dim` treatment, so it still reads as quieter.
@@ -22,41 +29,67 @@ pub fn phi_theme(depth: std.sys.ColorDepth) -> tui.Theme {
 }
 
 
-/// Render one block: `header` rows (first row may carry `first_prefix` /
-/// bold bracket), then `body` rows under `body_prefix`, capped at the
-priv fn draw_header_rows(mut v: tui.View<UiMsg>, style: BlockStyle, header: Vec<str>) {
-    for h: u64 in 0..header.len() {
-        if h == 0 && style.bold_bracket {
-            let text = header[0]
-            let close = try { text.find(" ")? } catch { std.NotFound { .. } => text.len() }
-            v.rich(width: .Fill, wrap: true, background: style.bg, foreground: style.fg) { v =>
-                v.span(text[0..close].clone(), bold: true)
-                if close < text.len() { v.span(text[close..].clone()) }
+pub fn draw_block(mut v: tui.View<UiMsg>, style: BlockStyle, header: Vec<str>, body: Vec<str>, bottom_pad: bool, first_row: u64, sel: Option<((u64, u32), (u64, u32))>) {
+    // Vertical padding is asymmetric: the top pad always stays (it separates
+    // this block from the one above, including the first of a repeated run);
+    // only the bottom pad is dropped when a same-type block follows, so a
+    // repeated run carries one blank row between blocks, not two.
+    v.box(width: .Fill, background: style.bg, padding: .{ top: style.pad_y, bottom: if bottom_pad { style.pad_y } else { 0 }, left: style.pad_x, right: style.pad_x }) { v =>
+        v.col(width: .Fill) { v =>
+            let row = first_row + style.pad_y.to_u64()
+            for h: u64 in 0..header.len() {
+                draw_selected_line(mut v, style, header[h].clone(), h == 0, false, row, sel, v.width())
+                row += wrap_segments(header[h], row_cols(VisibleRow { block: 0, text: header[h].clone(), prefix: if h == 0 { style.first_prefix.clone() } else { "" }, pad_x: style.pad_x, pad: false }, v.width())).len()
             }
-        } else if h == 0 && !style.first_prefix.is_empty() {
-            v.rich(width: .Fill, wrap: true, background: style.bg, foreground: style.fg) { v =>
-                v.span(style.first_prefix.clone(), bold: true)
-                v.span(header[0].clone())
+            for line in body.view_of() {
+                draw_selected_line(mut v, style, line.clone(), false, true, row, sel, v.width())
+                row += wrap_segments(line, row_cols(VisibleRow { block: 0, text: line.clone(), prefix: style.body_prefix.clone(), pad_x: style.pad_x, pad: false }, v.width())).len()
             }
-        } else {
-            v.text_untrusted(header[h], .{ foreground: style.fg, background: style.bg, width: .Fill, wrap: true })
         }
     }
 }
 
-pub fn draw_block(mut v: tui.View<UiMsg>, style: BlockStyle, header: Vec<str>, body: Vec<str>, bottom_pad: bool) {
-    // Vertical padding is asymmetric: the top pad always stays (it separates
-    // this block from the one above, including the first of a repeated run);
-    // only the bottom pad is dropped when a same-type block follows, so a
-    // repeated run carries one blank row between blocks, not two. Using
-    // `.xy` here would zero both sides and strip the first block's top pad.
-    v.box(width: .Fill, background: style.bg, padding: .{ top: style.pad_y, bottom: if bottom_pad { style.pad_y } else { 0 }, left: style.pad_x, right: style.pad_x }) { v =>
-        v.col(width: .Fill) { v =>
-            draw_header_rows(mut v, style, header)
-            for line in body.view_of() {
-                v.text_untrusted("${style.body_prefix}${line}", .{ dim: style.body_prefix != "", foreground: style.body_fg, background: style.bg, width: .Fill, wrap: true })
+/// Render one logical line, one `rich` per wrapped segment so only the
+/// selected columns of a segment get the inverted colours. Unselected
+/// segments keep the line's normal rendering (including bold brackets).
+priv fn draw_selected_line(mut v: tui.View<UiMsg>, style: BlockStyle, text: str, first: bool, is_body: bool, row: u64, sel: Option<((u64, u32), (u64, u32))>, width: u16) {
+    let prefix = if is_body { style.body_prefix.clone() } else if first { style.first_prefix.clone() } else { "" }
+    let cols = row_cols(VisibleRow { block: 0, text: text.clone(), prefix: prefix.clone(), pad_x: style.pad_x, pad: false }, width)
+    let segs = wrap_segments(text, cols)
+    let seg_row = row
+    let si: u64 = 0
+    for (s0, s1) in segs.view_of() {
+        let range: Option<(u64, u64)> = match sel { .Some(s) => segment_sel(text, s0, s1, ui.tokens.str_width_with(prefix, .Unicode), style.pad_x, seg_row, si, s), .None => .None }
+        match range {
+            .Some((from, to)) => {
+                v.rich(width: .Fill, wrap: false, background: style.bg, foreground: if is_body { style.body_fg } else { style.fg }) { v =>
+                    if si == 0 && !prefix.is_empty() { v.span(prefix.clone()) }
+                    if from > s0 { v.span(text[s0..from].clone()) }
+                    if to > from { v.span(text[from..to].clone(), foreground: style.bg, background: style.fg) }
+                    if s1 > to { v.span(text[to..s1].clone()) }
+                }
+            }
+            .None => {
+                let seg_text = text[s0..s1].clone()
+                if is_body {
+                    v.text_untrusted(if si == 0 { "${prefix}${seg_text}" } else { seg_text.clone() }, .{ dim: prefix != "", foreground: style.body_fg, background: style.bg, width: .Fill, wrap: false })
+                } else if si == 0 && first && style.bold_bracket {
+                    let close = try { seg_text.find(" ")? } catch { std.NotFound { .. } => seg_text.len() }
+                    v.rich(width: .Fill, wrap: false, background: style.bg, foreground: style.fg) { v =>
+                        v.span(seg_text[0..close].clone(), bold: true)
+                        if close < seg_text.len() { v.span(seg_text[close..].clone()) }
+                    }
+                } else if si == 0 && first && !prefix.is_empty() {
+                    v.rich(width: .Fill, wrap: false, background: style.bg, foreground: style.fg) { v =>
+                        v.span(prefix.clone(), bold: true)
+                        v.span(seg_text.clone())
+                    }
+                } else {
+                    v.text_untrusted(seg_text, .{ foreground: style.fg, background: style.bg, width: .Fill, wrap: false })
+                }
             }
         }
+        seg_row += 1; si += 1
     }
 }
 
@@ -65,15 +98,15 @@ pub fn draw_block(mut v: tui.View<UiMsg>, style: BlockStyle, header: Vec<str>, b
 /// all streamed lines are shown; when collapsed only a `Thinking` spinner
 /// row is shown. Once finished and collapsed, the whole block is replaced
 /// by `Thought for {n} seconds`.
-priv fn draw_thinking_block(mut v: tui.View<UiMsg>, body: Vec<str>, expanded: bool, open: bool, elapsed_ns: Option<u64>, frame: u64, bottom_pad: bool) {
+priv fn draw_thinking_block(mut v: tui.View<UiMsg>, body: Vec<str>, expanded: bool, open: bool, elapsed_ns: Option<u64>, frame: u64, bottom_pad: bool, first_row: u64, sel: Option<((u64, u32), (u64, u32))>) {
     if open && expanded {
-        draw_block(mut v, BlockKind.style(.Thinking), body, [], bottom_pad)
+        draw_block(mut v, BlockKind.style(.Thinking), body, [], bottom_pad, first_row, sel)
     } else if open {
-        draw_block(mut v, BlockKind.style(.Thinking), [], ["${spinner_frame(frame)} Thinking"], bottom_pad)
+        draw_block(mut v, BlockKind.style(.Thinking), [], ["Thinking ${spinner_frame(frame)}"], bottom_pad, first_row, sel)
     } else if expanded {
-        draw_block(mut v, BlockKind.style(.Thinking), body, [], bottom_pad)
+        draw_block(mut v, BlockKind.style(.Thinking), body, [], bottom_pad, first_row, sel)
     } else {
-        draw_block(mut v, BlockKind.style(.Thinking), [thinking_placeholder(elapsed_ns)], [], bottom_pad)
+        draw_block(mut v, BlockKind.style(.Thinking), [thinking_placeholder(elapsed_ns)], [], bottom_pad, first_row, sel)
     }
 }
 
@@ -88,24 +121,31 @@ pub fn State.draw(mut s: State, mut v: tui.View<UiMsg>) {
     if s.following { s.scroll_offset = s.max_scroll_offset() } else { s.clamp_scroll() }
     let blocks = s.transcript.clone()
     let offset = s.scroll_offset
-    v.col_keyed("root", width: .Fill, height: .Fill, gap: 1, background: bg_color()) { v =>
+    v.col_keyed("root", width: .Fill, height: .Fill, background: bg_color()) { v =>
         v.scroll("transcript", width: .Fill, height: .Fill, offset_y: offset) { v =>
+            let sel_range: Option<((u64, u32), (u64, u32))> = if s.sel_active {
+                .Some(if (s.sel_start_row, s.sel_start_col) <= (s.sel_cur_row, s.sel_cur_col) { ((s.sel_start_row, s.sel_start_col), (s.sel_cur_row, s.sel_cur_col)) } else { ((s.sel_cur_row, s.sel_cur_col), (s.sel_start_row, s.sel_start_col)) })
+            } else { .None }
+            let first_row: u64 = 0
             for i: u64 in 0..blocks.len() {
                 match blocks[i] {
-                    .Thinking { lines, expanded, open, elapsed_ns } => draw_thinking_block(mut v, lines, expanded, open, elapsed_ns, s.spinner_frame, bottom_pad(blocks, i)),
+                    .Thinking { lines, expanded, open, elapsed_ns } => draw_thinking_block(mut v, lines, expanded, open, elapsed_ns, s.spinner_frame, bottom_pad(blocks, i), first_row, sel_range),
                     .ToolCall { header, output, expanded, ok } => {
                         let body: Vec<str> = []
                         if expanded { for line in output.view_of() { body.push(line.clone()) } }
-                        draw_block(mut v, BlockKind.style(if ok { .ToolOk } else { .ToolFail }), header, body, bottom_pad(blocks, i))
+                        draw_block(mut v, BlockKind.style(if ok { .ToolOk } else { .ToolFail }), header, body, bottom_pad(blocks, i), first_row, sel_range)
                     },
-                    .UserPrompt { lines } => draw_block(mut v, BlockKind.style(.UserPrompt), lines, [], bottom_pad(blocks, i)),
-                    .Answer { lines } => draw_block(mut v, BlockKind.style(.FinalOutput), lines, [], bottom_pad(blocks, i)),
-                    .Welcome { lines } => draw_block(mut v, BlockKind.style(.Welcome), lines, [], bottom_pad(blocks, i)),
-                    .Shortcuts { lines } => draw_block(mut v, BlockKind.style(.Shortcuts), lines, [], bottom_pad(blocks, i)),
+                    .UserPrompt { lines } => draw_block(mut v, BlockKind.style(.UserPrompt), lines, [], bottom_pad(blocks, i), first_row, sel_range),
+                    .Answer { lines } => draw_block(mut v, BlockKind.style(.FinalOutput), lines, [], bottom_pad(blocks, i), first_row, sel_range),
+                    .Welcome { lines } => draw_block(mut v, BlockKind.style(.Welcome), lines, [], bottom_pad(blocks, i), first_row, sel_range),
+                    .Shortcuts { lines } => draw_block(mut v, BlockKind.style(.Shortcuts), lines, [], bottom_pad(blocks, i), first_row, sel_range),
                 }
+                first_row += block_row_count(blocks, i, v.width())
             }
         }
+        draw_separator(mut v)
         tui.text_input_themed(mut v, "input", mut s.input, placeholder, height: .fixed(s.input_h))
-        v.text(status_line(s.cfg, s.busy, s.last_usage, s.session_prompt_tokens, s.session_completion_tokens), .{ dim: true, foreground: fg_color(), background: bg_color() })
+        draw_separator(mut v)
+        v.text(status_line(s.cfg, s.busy, s.last_usage, s.session_prompt_tokens, s.session_completion_tokens), .{ dim: true, foreground: fg_color(), background: bg_color(), width: .Fill, align: .End })
     }
 }

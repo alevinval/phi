@@ -2,9 +2,10 @@ namespace phi
 
 pub const PROMPT: str = "phi> "
 
-pub enum ArgShape { SingleShot { prompt: str }, Interactive, UsageError }
+pub enum ArgShape { SingleShot { prompt: str }, SystemPrompt, Interactive, UsageError }
 pub fn parse_args(args: Vec<str>) -> ArgShape {
     if args.len() == 0 { .Interactive }
+    else if args.len() == 1 && args[0] == "--system-prompt" { .SystemPrompt }
     else if args.len() == 1 && !args[0].starts_with("-") { .SingleShot { prompt: args[0].clone() } }
     else { .UsageError }
 }

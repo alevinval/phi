@@ -1,18 +1,22 @@
 namespace phi
 
+/// The plain identity prompt most session tests seed with; the prompt
+/// package owns building real ones, `Session.new` just stores the string.
+priv const SEED_PROMPT: str = "You are phi, an efficient coding harness."
+
 test "session seeds AGENTS.md under the header when provided" {
-    let s = Session.new(Config.default(), .Some("repo rules"), .None)
+    let s = Session.new(Config.default(), "## Project instructions (from AGENTS.md)\nrepo rules")
     assert s.messages.len() == 1 && s.messages[0].content is .Some(c) && c.contains("## Project instructions (from AGENTS.md)") && c.contains("repo rules")
 }
 
 test "session seeds system and user messages" {
-    let s = Session.new(Config.default(), .None, .None)
+    let s = Session.new(Config.default(), SEED_PROMPT.clone())
     s.append_prompt( "hi")
     assert s.messages.len() == 2 && s.messages[0].role == "system" && s.messages[1].role == "user" && s.rounds == 0
 }
 
 test "text-only reply finishes immediately" {
-    let s = Session.new(Config.default(), .None, .None)
+    let s = Session.new(Config.default(), SEED_PROMPT.clone())
     s.append_prompt( "hi")
     assert s.step( Reply { content: "hello", reasoning: "", calls: [] }) is .Done { text } && text == "hello"
     assert s.messages.len() == 2
@@ -20,7 +24,7 @@ test "text-only reply finishes immediately" {
 
 test "tool calls run, then results are recorded in order" {
     let call = ToolCall { id: "c1", type: "function", function: ToolFunctionCall { name: "$", arguments: "{\"command\":\"pwd\"}" } }
-    let s = Session.new(Config.default(), .None, .None)
+    let s = Session.new(Config.default(), SEED_PROMPT.clone())
     s.append_prompt( "where?")
     assert s.step( Reply { content: "", reasoning: "", calls: [call.clone()] }) is .RunCalls
     s.record_results( "", [call], ["exit 0\n/home\n"])
@@ -28,7 +32,7 @@ test "tool calls run, then results are recorded in order" {
 }
 
 test "history carries across prompts and resets on a new conversation" {
-    let s = Session.new(Config.default(), .None, .None)
+    let s = Session.new(Config.default(), SEED_PROMPT.clone())
     assert s.messages.len() == 1 && s.messages[0].role == "system"
     s.append_prompt( "first")
     assert s.step( Reply { content: "answer one", reasoning: "", calls: [] }) is .Done { text } && text == "answer one"
@@ -38,21 +42,21 @@ test "history carries across prompts and resets on a new conversation" {
     assert s.messages[1].role == "user" && s.messages[1].content is .Some(c) && c == "first"
     assert s.messages[2].role == "assistant" && s.messages[2].content is .Some(c) && c == "answer one"
     assert s.messages[3].role == "user" && s.messages[3].content is .Some(c) && c == "second"
-    let fresh = Session.new(Config.default(), .None, .None)
+    let fresh = Session.new(Config.default(), SEED_PROMPT.clone())
     assert fresh.messages.len() == 1
 }
 
 test "record_results drops unpaired calls instead of trapping" {
     let call = ToolCall { id: "c1", type: "function", function: ToolFunctionCall { name: "$", arguments: "{}" } }
     let call2 = ToolCall { id: "c2", type: "function", function: ToolFunctionCall { name: "$", arguments: "{}" } }
-    let s = Session.new(Config.default(), .None, .None)
+    let s = Session.new(Config.default(), SEED_PROMPT.clone())
     s.append_prompt( "hi")
     s.record_results( "", [call, call2], ["only one"])
     assert s.messages.len() == 4 && s.messages[3].tool_call_id is .Some(id) && id == "c1"
 }
 
 test "round budget exhausts" {
-    let s = Session.new(Config.default(), .None, .None)
+    let s = Session.new(Config.default(), SEED_PROMPT.clone())
     s.append_prompt( "loop")
     for _ in 0..DEFAULT_MAX_ROUNDS { assert s.step( Reply { content: "", reasoning: "", calls: [] }) is .Done { .. } }
     assert s.step( Reply { content: "", reasoning: "", calls: [] }) is .Exhausted
@@ -60,7 +64,7 @@ test "round budget exhausts" {
 }
 
 test "record_results drops extra results and handles empty calls" {
-    let s = Session.new(Config.default(), .None, .None)
+    let s = Session.new(Config.default(), SEED_PROMPT.clone())
     s.append_prompt( "hi")
     s.record_results( "thinking", [], ["orphan"])
     assert s.messages.len() == 3 && s.messages[2].role == "assistant"
@@ -68,7 +72,7 @@ test "record_results drops extra results and handles empty calls" {
 
 test "zero round budget exhausts before deciding" {
     let cfg = Config.default(); cfg.max_rounds = 0
-    let s = Session.new(cfg, .None, .None)
+    let s = Session.new(cfg, SEED_PROMPT.clone())
     s.append_prompt( "hi")
     assert s.step( Reply { content: "hi", reasoning: "", calls: [] }) is .Exhausted
     assert s.exhausted_text() == "phi: stopped after 1 rounds without a final answer."
@@ -77,8 +81,13 @@ test "zero round budget exhausts before deciding" {
 test "exhaustion takes precedence over tool calls" {
     let cfg = Config.default(); cfg.max_rounds = 1
     let call = ToolCall { id: "c1", type: "function", function: ToolFunctionCall { name: "$", arguments: "{}" } }
-    let s = Session.new(cfg, .None, .None)
+    let s = Session.new(cfg, SEED_PROMPT.clone())
     s.append_prompt( "hi")
     assert s.step( Reply { content: "", reasoning: "", calls: [call.clone()] }) is .RunCalls
     assert s.step( Reply { content: "", reasoning: "", calls: [call] }) is .Exhausted
+}
+
+test "session seeds resolved model name when provided" {
+    let s = Session.new(Config.default(), "You are phi, an efficient coding harness.\n\nModel: advertised")
+    assert s.messages.len() == 1 && s.messages[0].content is .Some(c) && c.contains("Model: advertised")
 }

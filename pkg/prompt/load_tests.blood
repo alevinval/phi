@@ -1,0 +1,67 @@
+namespace phi
+
+test "load resolves the configured model and builds a prompt" {
+    provide { std.sys.MemFs } {
+        let p = SystemPrompt.load(Config.default())
+        assert p.model is .Some(m) && m == DEFAULT_MODEL
+        assert SystemPrompt.build(move p).contains("Model: ${DEFAULT_MODEL}")
+    }
+}
+
+test "load without HOME still builds the static prompt" {
+    provide { std.sys.MemFs } {
+        let cfg = Config.default()
+        assert SystemPrompt.build(SystemPrompt.load(cfg)).starts_with("You are phi, an efficient coding harness.")
+    }
+}
+
+test "load reads AGENTS.md and .gitignore from cwd" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("AGENTS.md", "rules")?
+        std.sys.write_text(".gitignore", "*.o")?
+        let p = SystemPrompt.load(Config.default())
+        assert p.agents is .Some(a) && a == "rules"
+        assert p.gitignore is .Some(g) && g == "*.o"
+        let built = SystemPrompt.build(move p)
+        assert built.contains("## Project instructions (from AGENTS.md)") && built.contains("## Ignored files (from .gitignore)")
+    }
+}
+
+test "load reads APPEND_SYSTEM.md under HOME, only when HOME is set" {
+    provide { std.sys.MemFs } {
+        let cfg = Config.default()
+        cfg.home = .Some("/home/u")
+        std.sys.Fs.make_dir_all("/home/u/.pi/agent")?
+        std.sys.write_text("/home/u/.pi/agent/APPEND_SYSTEM.md", "appended")?
+        let p = SystemPrompt.load(cfg)
+        assert p.append is .Some(a) && a == "appended"
+        assert SystemPrompt.build(move p).ends_with("appended")
+        // Unset HOME: the same file is never consulted.
+        let cfg2 = Config.default()
+        assert SystemPrompt.load(cfg2).append is .None
+    }
+}
+
+test "load tolerates missing, empty, and unreadable sources" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("AGENTS.md", "")?
+        std.sys.write_text(".gitignore", "*.o")?
+        let p = SystemPrompt.load(Config.default())
+        assert p.agents is .None && p.gitignore is .Some(_)
+        // Missing HOME file: no error, just .None.
+        let cfg = Config.default()
+        cfg.home = .Some("/nope")
+        assert SystemPrompt.load(cfg).append is .None
+    }
+}
+
+test "load propagates the resolved system, omitted when unset" {
+    provide { std.sys.MemFs } {
+        let cfg = Config.default()
+        cfg.system = .Some("Linux/x86_64")
+        let p = SystemPrompt.load(cfg)
+        assert p.system is .Some(s) && s == "Linux/x86_64"
+        assert SystemPrompt.build(move p).contains("System: Linux/x86_64")
+        assert SystemPrompt.load(Config.default()).system is .None
+    }
+}

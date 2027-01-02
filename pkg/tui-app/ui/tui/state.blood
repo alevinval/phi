@@ -38,8 +38,8 @@ pub fn BlockKind.style(kind: BlockKind) -> BlockStyle {
         .ToolFail => BlockStyle { bg: ui.tokens.PackedColor.hex(0x5a2e2eu32), fg: ui.tokens.PackedColor.hex(0xffffffu32), body_fg: ui.tokens.PackedColor.hex(0xc9a3a3u32), pad_x: 1, pad_y: 1, body_prefix: " │ ", bold_bracket: true, first_prefix: "" },
         .UserPrompt => BlockStyle { bg: ui.tokens.PackedColor.hex(0x3b2f5au32), fg: ui.tokens.PackedColor.hex(0xffffffu32), body_fg: ui.tokens.PackedColor.hex(0xffffffu32), pad_x: 1, pad_y: 1, body_prefix: "", bold_bracket: false, first_prefix: "" },
         .FinalOutput => BlockStyle { bg: ui.tokens.PackedColor.hex(0x1e2e3fu32), fg: ui.tokens.PackedColor.hex(0xffffffu32), body_fg: ui.tokens.PackedColor.hex(0xffffffu32), pad_x: 1, pad_y: 1, body_prefix: "", bold_bracket: false, first_prefix: "" },
-        .Welcome => BlockStyle { bg: ui.tokens.PackedColor.hex(0x1e2e3fu32), fg: ui.tokens.PackedColor.hex(0xffffffu32), body_fg: ui.tokens.PackedColor.hex(0xffffffu32), pad_x: 1, pad_y: 0, body_prefix: "", bold_bracket: false, first_prefix: "" },
-        .Shortcuts => BlockStyle { bg: ui.tokens.PackedColor.hex(0x1e2e3fu32), fg: ui.tokens.PackedColor.hex(0x808080u32), body_fg: ui.tokens.PackedColor.hex(0x808080u32), pad_x: 1, pad_y: 0, body_prefix: "", bold_bracket: false, first_prefix: "" },
+        .Welcome => BlockStyle { bg: ui.tokens.PackedColor.hex(0x1e2e3fu32), fg: ui.tokens.PackedColor.hex(0xffffffu32), body_fg: ui.tokens.PackedColor.hex(0xffffffu32), pad_x: 1, pad_y: 1, body_prefix: "", bold_bracket: false, first_prefix: "" },
+        .Shortcuts => BlockStyle { bg: ui.tokens.PackedColor.hex(0x1e2e3fu32), fg: ui.tokens.PackedColor.hex(0x808080u32), body_fg: ui.tokens.PackedColor.hex(0x808080u32), pad_x: 1, pad_y: 1, body_prefix: "", bold_bracket: false, first_prefix: "" },
     }
 }
 
@@ -128,6 +128,12 @@ pub struct State {
     thinking_expanded: bool,
     /// Global expansion preference for tool-call blocks, likewise.
     tool_calls_expanded: bool,
+    sel_active: bool,
+    sel_start_row: u64,
+    sel_start_col: u32,
+    sel_cur_row: u64,
+    sel_cur_col: u32,
+    mux: terminal.Mux,
 }
 
 /// TUI-only key shortcuts, one line each, shown at startup under the welcome.
@@ -136,7 +142,7 @@ pub fn tui_shortcuts_text() -> str {
 }
 
 pub fn State.new() -> State {
-    let state = State { input: tui.TextInputState.multiline(), transcript: [], busy: false, scroll_offset: 0, following: true, view_h: 0, view_w: 0, input_h: 1, cfg: Config.default(), last_usage: .None, session_prompt_tokens: 0, session_completion_tokens: 0, reasoning_open: false, thinking_open: false, thinking_started_ns: .None, spinner_frame: 0, thinking_expanded: false, tool_calls_expanded: false, output_open: false, tool_output_open: false, streamed_tool_output: false, streamed_indexes: [], streamed_positions: [], pending_tool_calls: [], streamed_output: false }
+    let state = State { input: tui.TextInputState.multiline(), transcript: [], busy: false, scroll_offset: 0, following: true, view_h: 0, view_w: 0, input_h: 1, cfg: Config.default(), last_usage: .None, session_prompt_tokens: 0, session_completion_tokens: 0, reasoning_open: false, thinking_open: false, thinking_started_ns: .None, spinner_frame: 0, thinking_expanded: false, tool_calls_expanded: false, sel_active: false, sel_start_row: 0, sel_start_col: 0, sel_cur_row: 0, sel_cur_col: 0, mux: .None, output_open: false, tool_output_open: false, streamed_tool_output: false, streamed_indexes: [], streamed_positions: [], pending_tool_calls: [], streamed_output: false }
     state
 }
 
@@ -163,6 +169,7 @@ pub fn State.reset_conversation(mut s: State) {
     s.streamed_positions = []
     s.pending_tool_calls = []
     s.streamed_output = false
+    s.sel_active = false
     s.last_usage = .None
     s.session_prompt_tokens = 0
     s.session_completion_tokens = 0
@@ -180,9 +187,20 @@ pub fn input_rows(lines: u64) -> u16 {
 
 
 
-/// Height left for the transcript once the input rows, status line, and root gaps are reserved.
+/// One continuous light-line row spanning the terminal width, drawn in blue
+/// above the prompt input to separate it from the transcript.
+pub fn input_separator(width: u16) -> str { std.text.repeat("─", width.to_u64()) }
+
+/// Rows `draw` reserves below the transcript: two separators, the status
+/// line, and one slack row (the layout keeps one row spare under the
+/// scroll viewport, as the viewport tests encode).
+pub const BELOW_TRANSCRIPT_ROWS: u16 = 4
+
+/// Height left for the transcript once the input rows and the
+/// below-transcript rows are reserved.
 priv fn scroll_viewport_h(rows: u16, input_h: u16) -> u16 {
-    if rows <= input_h + 6 { 0 } else { rows - input_h - 6 }
+    let reserve = input_h + BELOW_TRANSCRIPT_ROWS
+    if rows <= reserve { 0 } else { rows - reserve }
 }
 
 /// Largest `scroll_offset` that still shows the newest line.
@@ -483,8 +501,9 @@ priv fn append_tool_output_delta(mut blocks: Vec<Block>, text: str, open: bool, 
 }
 
 
-/// Spinner glyphs, cycled by `State.spinner_frame` while thinking is open.
-pub fn spinner_frame(frame: u64) -> str { match frame % 4 { 0 => "-", 1 => "|", 2 => "/", _ => "\\" } }
+/// Ellipsis dots, cycled by `State.spinner_frame` while thinking is open:
+/// `.`, `..`, `...`, `..`.
+pub fn spinner_frame(frame: u64) -> str { match frame % 4 { 0 => ".", 1 => "..", 2 => "...", _ => ".." } }
 
 /// "Thought for 1 second" / "Thought for 3 seconds" for a finished block;
 /// no elapsed time recorded yet falls back to the old `*thinking*` marker.

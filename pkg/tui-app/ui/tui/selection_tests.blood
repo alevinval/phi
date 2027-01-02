@@ -1,0 +1,65 @@
+namespace phi
+
+test "selection_text extracts one line" {
+    let blocks: Vec<Block> = []
+    push_final_output(mut blocks, "hello world\nsecond line")
+    // Answer block: top pad row 0, "hello world" row 1, "second line" row 2.
+    // Col 1 is the pad_x inset; col 2 is 'h'.
+    assert selection_text(blocks, 40, 1, 2, 1, 7) == "hello"
+    assert selection_text(blocks, 40, 1, 7, 1, 2) == "hello" // reversed
+    assert selection_text(blocks, 40, 1, 2, 2, 8) == "hello world\nsecond"
+    assert selection_text(blocks, 40, 1, 2, 1, 2) == ""
+}
+
+test "selection_text skips padding and honours scroll-free rows" {
+    let blocks: Vec<Block> = []
+    push_final_output(mut blocks, "abc")
+    // Row 0 is top pad; selecting row 0..1 col 2..4 yields just "ab".
+    assert selection_text(blocks, 40, 0, 2, 1, 4) == "ab"
+}
+
+test "selection_text follows wrapped segments" {
+    let blocks: Vec<Block> = []
+    push_final_output(mut blocks, "word word word word")
+    // Width 10: content cols = 10 - 2*pad_x = 8, so wraps after "word".
+    assert selection_text(blocks, 10, 1, 2, 2, 6) == "word word"
+}
+
+test "block_row_count matches visible rows at width zero" {
+    let blocks: Vec<Block> = []
+    push_final_output(mut blocks, "one\ntwo")
+    assert block_row_count(blocks, 0, 0) == 4 // top+bottom pad + 2 lines
+}
+
+test "selection_text rejoins wrapped line and spans logical lines" {
+    let blocks: Vec<Block> = []
+    push_final_output(mut blocks, "word word word word\nnext")
+    assert selection_text(blocks, 10, 1, 2, 5, 6) == "word word word word\nnext"
+}
+
+test "selection_text skips tool body prefix" {
+    let blocks: Vec<Block> = []
+    push_tool_call(mut blocks, "bash", "echo hi", true)
+    push_tool_output_at(mut blocks, 0, "hello")
+    // header row 1, body row 2; body prefix " │ " occupies cols 2..4, 'h' at col 5.
+    assert selection_text(blocks, 40, 2, 5, 2, 10) == "hello"
+}
+
+test "block_row_count counts wrapped segments" {
+    let blocks: Vec<Block> = []
+    push_final_output(mut blocks, "word word word word")
+    assert block_row_count(blocks, 0, 10) == 6 // top+bottom pad + 4 wrapped rows (8 content cols)
+}
+
+test "segment_sel clips to selection columns" {
+    let sel: ((u64, u32), (u64, u32)) = ((1, 2), (1, 7))
+    assert segment_sel("hello world", 0, 11, 0, 1, 1, 0, sel) == .Some((0, 5))
+    assert segment_sel("hello world", 0, 11, 0, 1, 2, 0, sel) == .None // row outside
+    let wide: ((u64, u32), (u64, u32)) = ((0, 2), (2, 4))
+    assert segment_sel("hello world", 0, 11, 0, 1, 1, 0, wide) == .Some((0, 11)) // interior row: whole segment
+    assert segment_sel("hello world", 0, 11, 0, 1, 0, 0, wide) == .Some((0, 11))
+    assert segment_sel("hello world", 0, 11, 0, 1, 2, 0, wide) == .Some((0, 2))
+    // Prefix columns map to byte 0: col 3 is inside " │ " (pad_x=1, width 3).
+    let pre: ((u64, u32), (u64, u32)) = ((2, 3), (2, 8))
+    assert segment_sel("hello", 0, 5, 3, 1, 2, 0, pre) == .Some((0, 3))
+}

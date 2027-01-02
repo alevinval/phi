@@ -2,9 +2,20 @@ namespace phi
 /// Resolve once in the composition root; front ends only pass Config down.
 /// Fixed defaults, refined by what the server advertises, falling back to
 /// the defaults if it is unreachable.
-pub fn resolve_config() -> Config needs { std.sys.Net } {
+pub fn resolve_config() -> Config needs { std.sys.Env, std.sys.Net } {
     let advertised: Option<ModelInfo> = try { fetch_model_info(DEFAULT_LLM_PORT)? } catch { std.sys.IoError { .. } | std.Malformed { .. } | std.NotFound { .. } | std.json.Bad { .. } => .None }
-    apply_advertised(Config.default(), advertised)
+    let cfg = apply_advertised(Config.default(), advertised)
+    cfg.home = std.sys.Env.var_non_empty("HOME")
+    cfg.system = system_name(std.os.target(), std.os.host_cpu())
+    cfg
+}
+
+/// `OS/arch` label for the seeded system prompt, e.g. `Linux/x86_64`.
+/// Pure over the probed values so every target can be tested without a host.
+priv fn system_name(os: std.os.Os, arch: std.os.CpuArch) -> Option<str> {
+    let os_name = match os { .Linux => "Linux", .MacOs => "macOS", .Windows => "Windows", .Wasm => "Wasm" }
+    let arch_name = match arch { .X86_64 => "x86_64", .Aarch64 => "aarch64" }
+    .Some("${os_name}/${arch_name}")
 }
 
 /// Pure advertised-info step, split from `resolve_config` so it is testable

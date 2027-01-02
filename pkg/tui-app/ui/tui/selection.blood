@@ -1,0 +1,168 @@
+namespace phi
+
+/// One rendered transcript row, as `draw` would emit it: a blank padding row
+/// (`pad`), or a logical line (header or body) drawn under its block's
+/// `pad_x` inset and `prefix` (e.g. " \u{2502} " for tool output).
+pub struct VisibleRow {
+    block: u64,
+    text: str,
+    prefix: str,
+    pad_x: u8,
+    pad: bool,
+}
+
+priv fn displayed_lines(b: Block) -> (Vec<str>, Vec<str>, BlockKind) {
+    match b {
+        .Thinking { lines, expanded, open, elapsed_ns } => {
+            if open && !expanded { ([ "Thinking ${spinner_frame(0)}" ], [], .Thinking) }
+            else if !open && !expanded { ([ thinking_placeholder(elapsed_ns) ], [], .Thinking) }
+            else { (lines.clone(), [], .Thinking) }
+        },
+        .ToolCall { header, output, expanded, ok } => {
+            (header.clone(), if expanded { output.clone() } else { [] }, if ok { .ToolOk } else { .ToolFail })
+        },
+        .UserPrompt { lines } => (lines.clone(), [], .UserPrompt),
+        .Answer { lines } => (lines.clone(), [], .FinalOutput),
+        .Welcome { lines } => (lines.clone(), [], .Welcome),
+        .Shortcuts { lines } => (lines.clone(), [], .Shortcuts),
+    }
+}
+
+/// Every row `draw` emits for `blocks` at `width`, padding rows included,
+/// in scroll order. This is the single model behind both selection
+/// extraction and the highlighted rendering during a drag.
+pub fn visible_rows(blocks: Vec<Block>) -> Vec<VisibleRow> {
+    let rows: Vec<VisibleRow> = []
+    for i: u64 in 0..blocks.len() {
+        let (header, body, kind) = displayed_lines(blocks[i])
+        let style = BlockKind.style(kind)
+        let pad_y = style.pad_y; let pad_x = style.pad_x; let body_prefix = style.body_prefix.clone()
+        for _ in 0..pad_y { rows.push(VisibleRow { block: i, text: "", prefix: "", pad_x, pad: true }) }
+        for hi: u64 in 0..header.len() { rows.push(VisibleRow { block: i, text: header[hi].clone(), prefix: if hi == 0 { style.first_prefix.clone() } else { "" }, pad_x, pad: false }) }
+        for line in body.view_of() { rows.push(VisibleRow { block: i, text: line.clone(), prefix: body_prefix.clone(), pad_x, pad: false }) }
+        if bottom_pad(blocks, i) { for _ in 0..pad_y { rows.push(VisibleRow { block: i, text: "", prefix: "", pad_x, pad: true }) } }
+    }
+    rows
+}
+
+/// Wrapped segments of `text` at `cols` cells, as byte ranges (start, end).
+pub fn wrap_segments(text: str, cols: u64) -> Vec<(u64, u64)> {
+    let segs: Vec<(u64, u64)> = []
+    if text.is_empty() { segs.push((0, 0)); return segs }
+    if cols == 0 { segs.push((0, text.len())); return segs }
+    let cur: u64 = 0
+    loop {
+        let b = ui.tokens.wrap_break(text, cur, text.len(), cols)
+        let end = if b.end > cur { b.end } else { text.len() }
+        segs.push((cur, end))
+        if b.next <= cur || b.next >= text.len() { break }
+        cur = b.next
+    }
+    segs
+}
+
+priv fn row_cols(row: VisibleRow, width: u16) -> u64 {
+    if width == 0 { return 0 }
+    width.to_u64().saturating_sub(2 * row.pad_x.to_u64()).saturating_sub(ui.tokens.str_width_with(row.prefix, .Unicode))
+}
+
+/// Screen rows a block emits at `width`: padding plus one per wrapped segment.
+pub fn block_row_count(blocks: Vec<Block>, idx: u64, width: u16) -> u64 {
+    let (header, body, kind) = displayed_lines(blocks[idx])
+    let style = BlockKind.style(kind)
+    let n: u64 = style.pad_y.to_u64()
+    for hi: u64 in 0..header.len() { n += wrap_segments(header[hi], row_cols(VisibleRow { block: idx, text: header[hi].clone(), prefix: if hi == 0 { style.first_prefix.clone() } else { "" }, pad_x: style.pad_x, pad: false }, width)).len() }
+    let body_prefix = style.body_prefix.clone(); let pad_x = style.pad_x
+    for line in body.view_of() { n += wrap_segments(line, row_cols(VisibleRow { block: idx, text: line.clone(), prefix: body_prefix.clone(), pad_x, pad: false }, width)).len() }
+    if bottom_pad(blocks, idx) { n += style.pad_y.to_u64() }
+    n
+}
+
+/// Byte offset in `row.text` for screen column `col` (the byte just before
+/// the character drawn at that column; padding and prefix map to 0).
+priv fn byte_at_col(row: VisibleRow, col: u32) -> u64 {
+    if col <= row.pad_x.to_u32() { return 0 }
+    let prefix_cols = ui.tokens.str_width_with(row.prefix, .Unicode)
+    let inner = col.to_u64() - row.pad_x.to_u64()
+    if inner <= prefix_cols { return 0 }
+    let want = inner - prefix_cols - 1
+    let bytes: u64 = 0
+    let cells: u64 = 0
+    while bytes < row.text.len() {
+        let d = std.text.decode_char_bounded(row.text, bytes, row.text.len())
+        if d.len == 0 { break }
+        if cells >= want { break }
+        cells += std.text.char_width(d.c)
+        bytes += d.len
+    }
+    bytes
+}
+
+/// Selected text between two global (scrolled) rows/columns, in either
+/// order. Empty when the endpoints coincide. Padding rows contribute
+/// nothing; wrapped segments of one logical line are rejoined verbatim
+/// (including the separator the wrap consumed), lines join with `\n`.
+pub fn selection_text(blocks: Vec<Block>, width: u16, start_row: u64, start_col: u32, end_row: u64, end_col: u32) -> str {
+    let (sr, sc, er, ec) = if (start_row, start_col) <= (end_row, end_col) { (start_row, start_col, end_row, end_col) } else { (end_row, end_col, start_row, start_col) }
+    if (sr, sc) == (er, ec) { return "" }
+    let rows = visible_rows(blocks)
+    let out: str = ""
+    let seg: u64 = 0
+    for row in rows.view_of() {
+        if row.pad { seg += 1; continue }
+        let segs = wrap_segments(row.text, row_cols(row, width))
+        let from: u64 = 0
+        let to: u64 = row.text.len()
+        let in_range = false
+        let si: u64 = 0
+        for (s0, s1) in segs.view_of() {
+            if seg >= sr && seg <= er {
+                in_range = true
+                if seg == sr {
+                    let seg_prefix = if si == 0 { row.prefix.clone() } else { "" }
+                    from = s0 + byte_at_col(VisibleRow { block: row.block, text: row.text[s0..s1].clone(), prefix: seg_prefix, pad_x: row.pad_x, pad: false }, sc)
+                }
+                if seg == er {
+                    let seg_prefix = if si == 0 { row.prefix.clone() } else { "" }
+                    to = s0 + byte_at_col(VisibleRow { block: row.block, text: row.text[s0..s1].clone(), prefix: seg_prefix, pad_x: row.pad_x, pad: false }, ec)
+                }
+            }
+            seg += 1; si += 1
+        }
+        if in_range && to > from {
+            if !out.is_empty() { out.push("\n") }
+            out.push(row.text[from..to].clone())
+        }
+    }
+    out
+}
+
+/// Selected byte range `(from, to)` (absolute in `text`) of wrapped segment
+/// `si` of a row at global `seg_row`, or `.None` when the row lies outside
+/// `sel` (normalized). Prefix and pad columns are never selected: they map
+/// to byte 0, matching `selection_text`.
+priv fn byte_at_col_cols(text: str, pad_x: u8, prefix_cols: u64, col: u32) -> u64 {
+    if col <= pad_x.to_u32() { return 0 }
+    let inner = col.to_u64() - pad_x.to_u64()
+    if inner <= prefix_cols { return 0 }
+    let want = inner - prefix_cols - 1
+    let bytes: u64 = 0
+    let cells: u64 = 0
+    while bytes < text.len() {
+        let d = std.text.decode_char_bounded(text, bytes, text.len())
+        if d.len == 0 { break }
+        if cells >= want { break }
+        cells += std.text.char_width(d.c)
+        bytes += d.len
+    }
+    bytes
+}
+
+pub fn segment_sel(text: str, s0: u64, s1: u64, prefix_cols: u64, pad_x: u8, seg_row: u64, si: u64, sel: ((u64, u32), (u64, u32))) -> Option<(u64, u64)> {
+    let ((sr, sc), (er, ec)) = sel
+    if seg_row < sr || seg_row > er { return .None }
+    let cols = if si == 0 { prefix_cols } else { 0 }
+    let from = if seg_row == sr { s0 + byte_at_col_cols(text[s0..s1].clone(), pad_x, cols, sc) } else { s0 }
+    let to = if seg_row == er { s0 + byte_at_col_cols(text[s0..s1].clone(), pad_x, cols, ec) } else { s1 }
+    if to <= from { .None } else { .Some((from, to)) }
+}

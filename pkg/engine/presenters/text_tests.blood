@@ -24,11 +24,10 @@ test "welcome_text includes art, version, model and endpoint" {
     assert text.contains(PHI_ART) && text.contains("phi 0.1.0 assisted-by muse-glimmer-1.5-30b on 127.0.0.1:8080")
 }
 
-test "status_line busy, usage and session totals" {
+test "status_line shows idle/working, ctx usage, and session totals" {
     let cfg = Config.default()
-    assert status_line(cfg, false, .None, 0, 0).contains("idle · ctx —") && !status_line(cfg, false, .None, 0, 0).contains("session")
-    let text = status_line(cfg, true, .Some(Usage { prompt_tokens: 12300, completion_tokens: 400, total_tokens: 12700 }), 12300, 400)
-    assert text.contains("busy") && text.contains("ctx 12.3k / 131k (9%) · session ↑12.3k ↓400")
+    assert status_line(cfg, false, .None, 0, 0) == "idle · ctx —"
+    assert status_line(cfg, true, .Some(Usage { prompt_tokens: 12300, completion_tokens: 400, total_tokens: 12700 }), 12300, 400) == "working · ctx 12.3k / 131k (9%) · session ↑12.3k ↓400"
 }
 
 test "context_usage_text over-limit percentage is uncapped" {

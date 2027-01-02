@@ -2,8 +2,9 @@ namespace phi
 
 pub fn main() needs { std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Env, std.sys.Clock, std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.Malformed, std.io.TooLong } {
     let shape = parse_args(std.os.args())
-    if shape is .UsageError { std.sys.Stdio.write_out("usage: phi [prompt]\n")?; std.os.exit(2u8) }
+    if shape is .UsageError { std.sys.Stdio.write_out("usage: phi [--system-prompt | prompt]\n")?; std.os.exit(2u8) }
     let cfg = resolve_config()
+    if shape is .SystemPrompt { std.sys.Stdio.write_out(current_system_prompt(cfg))?; std.sys.Stdio.write_out("\n")?; std.os.exit(0u8) }
     if shape is .SingleShot { prompt } {
         provide { std.tasks.Tasks = std.tasks.PoolTasks } { std.os.exit(run_single(cfg, prompt)?.to_u8()) }
     }

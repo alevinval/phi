@@ -1,0 +1,42 @@
+namespace phi
+
+/// Load every dynamic part of the system prompt once, at session start.
+/// Each source is optional and never blocks startup: a missing, empty,
+/// or unreadable value becomes `.None`. Mid-session edits apply on the
+/// next `Engine.reset`, like the rest of the seeded system prompt.
+pub fn SystemPrompt.load(cfg: Config) -> SystemPrompt needs { std.sys.Fs } {
+    SystemPrompt.new(load_model(cfg), load_agents(), load_gitignore(), load_append_system(cfg), load_system(cfg))
+}
+
+/// Verbatim `./AGENTS.md`, or `.None` when absent or unreadable.
+priv fn read_text_or_none(path: str) -> Option<str> needs { std.sys.Fs } {
+    try { let text = std.sys.Fs.read_text(path)?; if text.is_empty() { .None } else { .Some(text) } } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => .None,
+    }
+}
+
+priv fn load_agents() -> Option<str> needs { std.sys.Fs } { read_text_or_none("AGENTS.md") }
+
+/// The model name resolved in `resolve_config` (server-advertised, or the
+/// default when unreachable), or `.None` when empty.
+priv fn load_model(cfg: Config) -> Option<str> {
+    if cfg.model.is_empty() { .None } else { .Some(cfg.model.clone()) }
+}
+
+/// The OS/architecture resolved in `resolve_config`, or `.None` when empty.
+priv fn load_system(cfg: Config) -> Option<str> {
+    match cfg.system { .Some(s) if !s.is_empty() => .Some(s.clone()), _ => .None }
+}
+
+/// The pi agent's appended system text, relative to `HOME`: a user-level
+/// suffix appended verbatim after all project context.
+pub const APPEND_SYSTEM_REL: str = ".pi/agent/APPEND_SYSTEM.md"
+
+/// Verbatim `${HOME}/.pi/agent/APPEND_SYSTEM.md`, or `.None` when `HOME`
+/// is unset or the file is absent/unreadable.
+priv fn load_append_system(cfg: Config) -> Option<str> needs { std.sys.Fs } {
+    match cfg.home { .Some(home) => read_text_or_none("${home}/${APPEND_SYSTEM_REL}"), .None => .None }
+}
+
+/// Verbatim `./.gitignore`, or `.None` when absent or unreadable.
+priv fn load_gitignore() -> Option<str> needs { std.sys.Fs } { read_text_or_none(".gitignore") }

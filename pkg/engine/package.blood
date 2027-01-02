@@ -1,7 +1,7 @@
 Package {
     name: "phi.engine"
     version: "0.1.0"
-    caps: [.Fs, .Process, .Net, .Scheduler, .Clock]
-    test_caps: [.Fs, .Process, .Net, .Scheduler, .Clock]
-    deps: [Dep { name: "phi.core", source: .Path { path: "../core" }, caps: [] }, Dep { name: "phi.tools", source: .Path { path: "../tools" }, caps: [.Process, .Clock, .Fs, .Scheduler] }]
+    caps: [.Env, .Fs, .Process, .Net, .Scheduler, .Clock]
+    test_caps: [.Env, .Fs, .Process, .Net, .Scheduler, .Clock]
+    deps: [Dep { name: "phi.prompt", source: .Path { path: "../prompt" }, caps: [.Fs] }, Dep { name: "phi.core", source: .Path { path: "../core" }, caps: [] }, Dep { name: "phi.tools", source: .Path { path: "../tools" }, caps: [.Process, .Clock, .Fs, .Scheduler] }]
 }

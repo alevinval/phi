@@ -74,14 +74,49 @@ pub fn State.submit(mut s: State, jobs: std.sync.Sink<Job>) {
     }
 }
 
-pub fn State.on_event(mut s: State, ev: terminal.Event, _rx: [u8], jobs: std.sync.Sink<Job>) -> tui.Action {
+pub fn State.on_event(mut s: State, ev: terminal.Event, _rx: [u8], jobs: std.sync.Sink<Job>) -> tui.Action needs { std.sys.Stdio } {
     match ev {
-        .Mouse { kind, row, .. } => {
-            // Wheel only scrolls over the transcript (rows above the input/hint).
+        .Mouse { kind, button, col, row, .. } => {
+            // Release first, even over input/status: otherwise a release
+            // outside the viewport leaves sel_active stuck on.
+            if kind == terminal.MOUSE_RELEASE {
+                if !s.sel_active || button != 0 { return .None }
+                s.sel_active = false
+                if row < s.view_h.to_u32() {
+                    s.sel_cur_row = s.scroll_offset.to_u64() + row.to_u64()
+                    s.sel_cur_col = col
+                }
+                let text = selection_text(s.transcript, s.view_w, s.sel_start_row, s.sel_start_col, s.sel_cur_row, s.sel_cur_col)
+                if !text.is_empty() {
+                    let seq = terminal.clip_seq_for(text, s.mux)
+                    if !seq.is_empty() {
+                        try { std.sys.Stdio.write_out(seq)? } catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("phi: clipboard write failed") }
+                    }
+                }
+                return .Redraw
+            }
             if row >= s.view_h.to_u32() { return .None }
             match kind {
                 terminal.MOUSE_SCROLL_UP => if s.scroll_by( -3) { .Redraw } else { .None },
                 terminal.MOUSE_SCROLL_DOWN => if s.scroll_by( 3) { .Redraw } else { .None },
+                terminal.MOUSE_PRESS => {
+                    if button != 0 { return .None }
+                    // Freeze following so streaming output does not re-anchor
+                    // scroll_offset (and thus the recorded endpoints) mid-drag.
+                    s.following = false
+                    s.sel_active = true
+                    s.sel_start_row = s.scroll_offset.to_u64() + row.to_u64()
+                    s.sel_start_col = col
+                    s.sel_cur_row = s.sel_start_row
+                    s.sel_cur_col = col
+                    .Redraw
+                },
+                terminal.MOUSE_DRAG => {
+                    if !s.sel_active || button != 0 { return .None }
+                    s.sel_cur_row = s.scroll_offset.to_u64() + row.to_u64()
+                    s.sel_cur_col = col
+                    .Redraw
+                },
                 _ => .None,
             }
         }
@@ -128,9 +163,10 @@ fn run_job(mut engine: Engine, job: Job, out_sink: std.sync.Sink<UiMsg>, waker: 
     }
 }
 
-pub fn run_tui(cfg: Config) -> i32 needs { std.sys.Env, std.sys.Net, std.sys.Process, std.sys.Clock, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.tasks.Tasks, std.sys.Fs } {
+pub fn run_tui(cfg: Config) -> i32 needs { std.sys.Stdio, std.sys.Env, std.sys.Net, std.sys.Process, std.sys.Clock, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.tasks.Tasks, std.sys.Fs } {
     let config = tui.RunConfig { title: "phi" }
-    let rt = tui.Runtime.new<UiMsg>(80, 24, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
+    let caps = terminal.caps_from_env()
+    let rt = tui.Runtime.new<UiMsg>(80, 24, ui.tokens.Theme.Dark, caps, config)
     let wch = terminal.WakeChannel.open()
     defer terminal.WakeChannel.close(move wch)
     let rx_ch: std.sync.Channel<UiMsg> = std.sync.Channel.unbounded<UiMsg>()
@@ -141,6 +177,7 @@ pub fn run_tui(cfg: Config) -> i32 needs { std.sys.Env, std.sys.Net, std.sys.Pro
     let out_sink: std.sync.Sink<UiMsg> = rx_ch.sink()
     let state = State.new()
     state.cfg = cfg.clone()
+    state.mux = caps.mux
     State.push_welcome(mut state)
     let waker = wch.waker()
     scope {

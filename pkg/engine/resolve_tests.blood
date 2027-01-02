@@ -16,3 +16,10 @@ test "apply_advertised ignores empty id and zero context" {
     let d = Config.default()
     assert cfg.model == d.model && cfg.context_window == d.context_window
 }
+
+test "system_name formats OS and arch" {
+    assert system_name(.Linux, .X86_64) is .Some(s) && s == "Linux/x86_64"
+    assert system_name(.MacOs, .Aarch64) is .Some(s) && s == "macOS/aarch64"
+    assert system_name(.Windows, .X86_64) is .Some(s) && s == "Windows/x86_64"
+    assert system_name(.Wasm, .Aarch64) is .Some(s) && s == "Wasm/aarch64"
+}

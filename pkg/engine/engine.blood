@@ -10,12 +10,23 @@ pub struct Engine {
     py: PythonSession,
 }
 
+/// The fully constructed system prompt for `cfg`, loaded from disk each
+/// time (so `reset` picks up mid-session edits).
+pub fn current_system_prompt(cfg: Config) -> str needs { std.sys.Fs } {
+    SystemPrompt.build(SystemPrompt.load(cfg))
+}
+
+/// A fresh session seeded with the current system prompt.
+priv fn seed_session(cfg: Config) -> Session needs { std.sys.Fs } {
+    Session.new(cfg, current_system_prompt(cfg))
+}
+
 pub fn Engine.new(move cfg: Config) -> Engine needs { std.sys.Fs } {
-    Engine { cfg, session: Session.new(cfg, load_agents(), load_gitignore()), py: PythonSession.new() }
+    Engine { cfg, session: seed_session(cfg), py: PythonSession.new() }
 }
 
 pub fn Engine.reset(mut e: Engine) needs { std.sys.Process, std.sys.Fs } {
-    e.session = Session.new(e.cfg, load_agents(), load_gitignore())
+    e.session = seed_session(e.cfg)
     PythonSession.reset(move e.py)
     e.py = PythonSession.new()
 }

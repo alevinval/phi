@@ -6,7 +6,7 @@ test "chat_events_checked maps transport failure to Unreachable" {
         cfg.port = 1
         let py = PythonSession.new()
         defer PythonSession.close(move py)
-        let unreachable = try { chat_events_checked(cfg, mut Session.new(cfg, .None, .None), mut py, "hi", { _ => () })?; false } catch { LlmError.Unreachable => true, LlmError.BadResponse => false }
+        let unreachable = try { chat_events_checked(cfg, mut Session.new(cfg, "x"), mut py, "hi", { _ => () })?; false } catch { LlmError.Unreachable => true, LlmError.BadResponse => false }
         assert unreachable
     }
 }
